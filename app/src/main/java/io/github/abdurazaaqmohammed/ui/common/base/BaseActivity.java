@@ -1,10 +1,6 @@
 package io.github.abdurazaaqmohammed.ui.common.base;
 
 
-import io.github.abdurazaaqmohammed.util.misc.EditorTasks;
-import io.github.abdurazaaqmohammed.data.prefs.MinimizedEditors;
-
-import android.R;
 import android.content.Intent;
 import android.os.Bundle;
 import android.view.View;
@@ -13,12 +9,15 @@ import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 
+import io.github.abdurazaaqmohammed.MPManager.R;
+import io.github.abdurazaaqmohammed.data.prefs.MinimizedEditors;
 import io.github.abdurazaaqmohammed.ui.common.theme.ThemeRegistry;
 import io.github.abdurazaaqmohammed.ui.common.util.AppFont;
 import io.github.abdurazaaqmohammed.util.io.ProgressManager;
+import io.github.abdurazaaqmohammed.util.misc.EditorTasks;
 
 /**
  * Single place for activity-wide UI behaviour.
@@ -35,6 +34,20 @@ public abstract class BaseActivity extends AppCompatActivity {
     private boolean explicitFinish;
     private boolean minimizedFinish;
     private MinimizedEditors.ParkedState pendingParkedState;
+
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        // Choose night mode before AppCompat wraps the context. A later
+        // onCreate configuration change would reapply the base style over
+        // the plugin and accent overlays installed before super.onCreate.
+        try {
+            getDelegate().setLocalNightMode(
+                    ThemeRegistry.modeFor(base, ThemeRegistry.appliedBaseId(base)));
+        } catch (Exception ignored) {
+            // Keep applySaved's defensive handling of external theme plugins.
+        }
+        super.attachBaseContext(base);
+    }
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -61,12 +74,12 @@ public abstract class BaseActivity extends AppCompatActivity {
         editorOwnerId = EditorTasks.bind(this, savedInstanceState);
         EditorTasks.syncActivityTaskRecents(this);
         MinimizedEditors.rebind(this);
-        View content = getWindow().getDecorView().findViewById(R.id.content);
+        View content = getWindow().getDecorView().findViewById(android.R.id.content);
         if (content != null) {
             ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
                 Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars()
                         | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
-                v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
+                v.setPadding(sys.left, sys.top, sys.right, findViewById(R.id.settingsBottomNav) == null ? sys.bottom : 0);
                 return insets;
             });
             ViewCompat.requestApplyInsets(content);
@@ -77,7 +90,7 @@ public abstract class BaseActivity extends AppCompatActivity {
         if (themeAppliesSystemBars()) {
             ThemeRegistry.applySystemBars(this);
         }
-        ThemeRegistry.applyActivityBackground(this);
+        ThemeRegistry.applyActivityBackgroundSmart(this);
     }
 
     /**
@@ -139,6 +152,14 @@ public abstract class BaseActivity extends AppCompatActivity {
         return title != null ? title.toString() : null;
     }
 
+    public final String resolveMinimizeTitle() {
+        return getMinimizeTitle();
+    }
+
+    /** Called if a companion-editor switch rolled back after parking state. */
+    public void onCompanionSwitchRollback() {
+    }
+
     protected boolean shouldAutoMinimize() {
         return EditorTasks.isSecondaryTaskRoot(this);
     }
@@ -193,6 +214,13 @@ public abstract class BaseActivity extends AppCompatActivity {
         if (intent != null && intent.getBooleanExtra("restore_progress", false)) {
             ProgressManager.restoreHidden();
         }
+        MinimizedEditors.ParkedState incoming = MinimizedEditors.takePendingParkedState(intent);
+        if (incoming != null) {
+            if (pendingParkedState != null && pendingParkedState != incoming) {
+                pendingParkedState.discard();
+            }
+            pendingParkedState = incoming;
+        }
     }
 
     @Override
@@ -200,7 +228,7 @@ public abstract class BaseActivity extends AppCompatActivity {
         // Explicit user exits unregister immediately; OS background evictions keep
         // reopenIntent entries intact, and minimized pops keep their parked state.
         if (explicitFinish && !minimizedFinish) MinimizedEditors.unregister(this);
-        if (!isChangingConfigurations() && pendingParkedState != null) {
+        if (pendingParkedState != null) {
             pendingParkedState.discard();
             pendingParkedState = null;
         }
@@ -246,6 +274,31 @@ public abstract class BaseActivity extends AppCompatActivity {
         setResult(RESULT_CANCELED);
         super.finish();
         overridePendingTransition(0, 0);
+    }
+
+    /** Finishes without discarding parked state or overwriting a forwarded activity result. */
+    public final void finishSwitchedToCompanion() {
+        minimizedFinish = true;
+        super.finish();
+        overridePendingTransition(0, 0);
+    }
+
+    /**
+     * Switches directly to a companion editor in the same task, preserving any
+     * minimize-restore tokens and forwarding the caller's pending activity result.
+     */
+    public final void launchCompanionEditor(Intent targetIntent) {
+        if (targetIntent == null) return;
+        EditorTasks.applySingleTaskFlags(targetIntent);
+        Intent own = getIntent();
+        int inheritedReq = own != null
+                ? own.getIntExtra(EditorTasks.EXTRA_SINGLE_TASK_REQUEST, -1) : -1;
+        if (inheritedReq >= 0 && !targetIntent.hasExtra(EditorTasks.EXTRA_SINGLE_TASK_REQUEST)) {
+            targetIntent.putExtra(EditorTasks.EXTRA_SINGLE_TASK_REQUEST, inheritedReq);
+        }
+        targetIntent.addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+        super.startActivityForResult(targetIntent, -1, null);
+        finishSwitchedToCompanion();
     }
 
     /** Closes a background minimized task silently without bringing MainActivity over itself. */

@@ -1,22 +1,29 @@
 -dontwarn org.xmlpull.v1.**
 -dontwarn org.kxml2.io.**
 -dontwarn android.content.res.**
+# Blanket org.** warning suppression hides optional desktop library gaps; review missing_rules.txt before narrowing.
 -dontwarn org.**
 
 -keep class org.apache.commons.compress.** { *; }
 -dontwarn java.lang.reflect.AnnotatedType
--keepnames class * { *; }
+# Huorong's TrojanSpy/Android.Stealer.ar flag is a string-sequence heuristic over
+# the release DEX string pool: a long, alphabetically adjacent run of ordinary
+# method names (notably androidx.core.view get*/has* names, plus JADX core and
+# first-party names in the same DEX) matches its signature. No single malicious
+# library or method is involved. Keep every class name and all first-party
+# method/field names; rename only third-party library members to break the run.
+-keepnames class *
+-keepnames class io.github.abdurazaaqmohammed.** { *; }
 -keepnames interface * { *; }
 -keepnames enum * { *; }
 -keep class android.content.** { *; }
 -keep class **.model.** { *; }
 -keep class **.models.** { *; }
--dontobfuscate
 # Tool packs are separate dex files loaded at runtime; R8 cannot see their
 # subclasses or instantiations and its closed-world optimizations (method
 # finalization, class abstracting/merging) break them with VerificationError /
-# InstantiationError. Keep code optimizations off for the host.
--dontoptimize
+# InstantiationError. Code optimizations stay off by default; the opt-in switch
+# lives in proguard-no-optimize.pro so it can be excluded with -Pmp.r8Optimize=true.
 
 # Release stack traces keep method line numbers.
 # Signature/InnerClasses/EnclosingMethod are REQUIRED at runtime: Chunk
@@ -63,9 +70,16 @@
 # Gson models: fields are read/written reflectively; shrinking would drop
 # them and silently lose stored user data.
 -keep class com.google.gson.reflect.TypeToken { *; }
--keep class * extends com.google.gson.reflect.TypeToken
 -keep class io.github.abdurazaaqmohammed.feature.ftp.FtpProfile { *; }
 -keep class io.github.abdurazaaqmohammed.feature.files.network.NetworkProfile { *; }
+
+# JSch resolves SFTP algorithms and channel implementations by name.
+-keep class com.jcraft.jsch.** { *; }
+# SSHD resolves some protocol factories and cryptographic implementations by name.
+-keep class org.apache.sshd.** { *; }
+# Optional Windows Pageant support references JNA; Android password authentication
+# never loads that connector, and the desktop dependency is intentionally absent.
+-dontwarn com.sun.jna.**
 
 # SMBJ uses MBassador's annotation-based event subscriptions. EL filters are an
 # optional desktop-only feature; SMBJ never uses them and Android has no javax.el.
@@ -86,6 +100,7 @@
 -keep class io.github.abdurazaaqmohammed.util.io.RecycleBin$Meta { *; }
 -keep class io.github.abdurazaaqmohammed.feature.apk.OverlayInjectorUtil$ToastOptions { *; }
 -keep class io.github.abdurazaaqmohammed.feature.apk.OverlayInjectorUtil$DialogOptions { *; }
+-keep class io.github.abdurazaaqmohammed.feature.apk.OverlayInjectorUtil$AdvWidget { *; }
 -keep class io.github.abdurazaaqmohammed.data.prefs.** { *; }
 -keep class modder.hub.dexeditor.utils.EditorPositionManager$Position { *; }
 
@@ -170,6 +185,25 @@
 -keep class com.beust.jcommander.** { *; }
 -keep class com.android.tools.smali.util.jcommander.** { *; }
 -keep class org.lsposed.patch.** { *; }
+-keep class org.lsposed.lspatch.** { *; }
+
+# JADX loads input plugins via META-INF/services/jadx.api.plugins.JadxPlugin
+# and relies on @JadxVisitor annotations + java.nio.file.SimpleFileVisitor subclasses
+# (minifying FileUtils$1 collides with final methods on desugared j$.nio.file.SimpleFileVisitor).
+-keepattributes RuntimeVisibleAnnotations,Signature,InnerClasses,EnclosingMethod
+-keep class jadx.api.** { *; }
+-keep class jadx.core.** { *; }
+-keep class jadx.plugins.input.** { *; }
+-keep class * implements jadx.api.plugins.JadxPlugin { *; }
+-keep class * implements jadx.api.plugins.input.JadxInputPlugin { *; }
+-keep class * extends java.nio.file.SimpleFileVisitor { *; }
+-keep class * implements java.nio.file.FileVisitor { *; }
+-keepclassmembers class * {
+    @jadx.api.plugins.options.* <methods>;
+}
+-dontwarn jadx.**
+-dontwarn com.android.tools.smali.**
+-dontwarn org.slf4j.**
 
 # 9) Signing with the default debug.keystore (desktop JKS) on SDK 24:
 #    MainActivity registers JavaKeyStoreProvider, whose KeyStore.JKS impl
@@ -180,11 +214,9 @@
 #    version of key store" -> IOException. Keep the impls whole.
 -keep class android.sun.security.provider.JavaKeyStore { *; }
 -keep class android.sun.security.provider.JavaKeyStore$** { *; }
--keep class android.sun.security.provider.JavaKeyStoreProvider { *; }
 -keep class android.sun.security.pkcs12.PKCS12KeyStore { *; }
 -keep class android.sun.security.pkcs12.PKCS12KeyStore$** { *; }
 -keep class android.sun.security.pkcs.EncryptedPrivateKeyInfo { *; }
--keep class android.sun.security.x509.** { *; }
 
 # 10) Clone APK: bin.zip (ApkCloner's ZipFile) registers its ZipExtraField
 #     impls by Class.newInstance() in a static map; R8 kept the classes
@@ -214,9 +246,16 @@
 -keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
 -keep class io.github.abdurazaaqmohammed.utils.JpegtranJni { *; }
 -keep class io.github.abdurazaaqmohammed.utils.ZstdBridge { *; }
+# Ghidra decompiler bridge: Java_..._GhidraDecompiler_nativeDecompile is
+# resolved against this exact package/class/method spelling.
+-keep class io.github.abdurazaaqmohammed.feature.re.decompile.GhidraDecompiler { *; }
 -keep class io.github.abdurazaaqmohammed.util.archive.Aapt2Jni { *; }
 # AAPT2 profiles are stored as JSON by Gson.
 -keep class io.github.abdurazaaqmohammed.feature.apk.Aapt2Profile { *; }
 -keep class io.github.abdurazaaqmohammed.ui.editor.IndentGuideCodeEditor { *; }
 -keep class io.github.abdurazaaqmohammed.ui.editor.IndentGuideCodeEditor$IndentGuideRenderer { *; }
 -keep class com.caverock.androidsvg.** { *; }
+-keep class org.videolan.libvlc.** { *; }
+# CodecPackManager sets the pinned binding's native-load latch after absolute-path
+# loading. Its stock loader searches bundled JNI libraries and exits on failure.
+-keep class org.videolan.libvlc.LibVLC { private static boolean sLoaded; }

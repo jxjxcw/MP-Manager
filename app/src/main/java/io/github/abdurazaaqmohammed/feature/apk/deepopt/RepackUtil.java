@@ -10,6 +10,7 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -29,31 +30,19 @@ public final class RepackUtil {
 
     public static void repack(File inputApk, File outFile, Set<String> filesToDelete,
                               APKLogger logger) throws IOException {
-        repack(inputApk, outFile, filesToDelete, null, logger);
-    }
-
-    public static void repack(File inputApk, File outFile, Set<String> filesToDelete,
-                              Set<String> targetAbis, APKLogger logger) throws IOException {
-        Set<String> skip = computeSkip(inputApk, filesToDelete, targetAbis);
+        Set<String> skip = computeSkip(inputApk, filesToDelete);
         if (logger != null && !skip.isEmpty())
             logger.logMessage("Repack: dropping " + skip.size() + " entries");
         ApkZipAlignUtil.rebuildApk(inputApk, outFile, null, null, null, skip);
     }
 
     private static Set<String> computeSkip(File inputApk, Set<String> filesToDelete) throws IOException {
-        return computeSkip(inputApk, filesToDelete, null);
-    }
-
-    private static Set<String> computeSkip(File inputApk, Set<String> filesToDelete,
-                                           Set<String> targetAbis) throws IOException {
         Set<String> skip = new HashSet<>();
         try (ZipFile zip = new ZipFile(inputApk)) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 String name = entries.nextElement().getName();
-                if (isSignatureFile(name)
-                        || isJunk(name, filesToDelete)
-                        || AbiFilter.shouldPruneAbi(name, targetAbis)) {
+                if (isSignatureFile(name) || isJunk(name, filesToDelete)) {
                     skip.add(name);
                 }
             }
@@ -76,7 +65,12 @@ public final class RepackUtil {
                 || name.endsWith(".dex") || name.equals("AndroidManifest.xml")
                 || name.equals("resources.arsc")) return false;
         for (String fd : filesToDelete) {
-            if (name.endsWith(fd) || name.matches(fd)) return true;
+            if (fd == null || fd.isEmpty()) continue;
+            if (name.endsWith(fd)) return true;
+            try {
+                if (name.matches(fd)) return true;
+            } catch (PatternSyntaxException ignored) {
+            }
         }
         return false;
     }

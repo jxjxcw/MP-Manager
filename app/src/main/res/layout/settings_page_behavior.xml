@@ -142,14 +142,6 @@
                     android:text="@string/open_player_as_act" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/fixMimeTypeToggle"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:textSize="14sp"
-                    android:layout_marginTop="4dp"
-                    android:text="@string/fix_mime_type" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/askBookmarkTabToggle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -182,6 +174,54 @@
                     android:text="@string/show_plugin_groups_sidebar" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/sidebarHideHeadersToggle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/left_menu_hide_headers"
+                    android:textSize="14sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/rightMenuHideHeadersToggle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/right_menu_hide_headers"
+                    android:textSize="14sp" />
+
+                <com.google.android.material.textfield.TextInputLayout
+                    style="@style/Widget.Material3.TextInputLayout.FilledBox.ExposedDropdownMenu"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:hint="@string/minimized_processes_menu_side"
+                    android:tag="setting_item">
+
+                    <AutoCompleteTextView
+                        android:id="@+id/minimizedProcessesMenuTv"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="none"
+                        android:textSize="14sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <com.google.android.material.textfield.TextInputLayout
+                    style="@style/Widget.Material3.TextInputLayout.FilledBox.ExposedDropdownMenu"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:hint="@string/minimized_processes_display_mode"
+                    android:tag="setting_item">
+
+                    <AutoCompleteTextView
+                        android:id="@+id/minimizedProcessesDisplayTv"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="none"
+                        android:textSize="14sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/showRestoreDialogToggle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -195,21 +235,6 @@
                     android:textSize="12sp"
                     android:alpha="0.7"
                     android:text="@string/show_restore_dialog_desc" />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/showEditorTasksInRecentsToggle"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:textSize="14sp"
-                    android:layout_marginTop="4dp"
-                    android:text="@string/show_editor_tasks_in_recents" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:textSize="12sp"
-                    android:alpha="0.7"
-                    android:text="@string/show_editor_tasks_in_recents_desc" />
 
                 <com.google.android.material.textfield.TextInputLayout
                     android:layout_width="match_parent"

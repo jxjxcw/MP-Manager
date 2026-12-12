@@ -9,6 +9,7 @@ import io.github.abdurazaaqmohammed.data.prefs.SearchHistoryHelper;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -29,15 +30,21 @@ import androidx.appcompat.app.AlertDialog;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.apk.axml.ResourceTableParser;
+import com.apk.axml.aXMLDecoder;
+import com.apk.axml.serializableItems.ResEntry;
 import com.github.difflib.text.DiffRow;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -46,9 +53,14 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 import io.github.abdurazaaqmohammed.MPManager.R;
+import io.github.abdurazaaqmohammed.data.prefs.MinimizedEditors;
+import io.github.abdurazaaqmohammed.feature.apk.ManifestPermissionCommenter;
 import io.github.abdurazaaqmohammed.ui.common.base.BaseActivity;
+import io.github.abdurazaaqmohammed.ui.common.util.PopupMenus;
 import io.github.codehasan.colorpicker.extensions.Extensions;
+import io.github.abdurazaaqmohammed.util.io.FileUtils;
 import io.github.abdurazaaqmohammed.util.misc.AppExecutors;
+import io.github.abdurazaaqmohammed.util.text.AbxUtil;
 
 /**
  * Compares two text files (or zip entries) line by line. It uses the same diff
@@ -64,6 +76,7 @@ public class CompareTextActivity extends BaseActivity {
 
     private static final int REQUEST_EXPORT_DIFF = 4201;
     private static final String PREF_FILE = "compare_text_prefs";
+    private static final String PREF_VIEW_MODE = "view_mode";
     private static final String PREF_WORD_WRAP = "word_wrap";
 
     /** Layout used by the diff view. */
@@ -100,7 +113,9 @@ public class CompareTextActivity extends BaseActivity {
     private View diffContainer;
     private ProgressBar progressBar;
     private DualDiffCanvasView diffCanvasView;
+    private View diffListWrap;
     private RecyclerView diffListView;
+    private DiffMinimapScrollerView diffMinimapView;
     private TextView emptyView;
     private DiffAdapter diffAdapter;
     private View searchBar;
@@ -123,27 +138,71 @@ public class CompareTextActivity extends BaseActivity {
         diffContainer = findViewById(R.id.text_diff_container);
         progressBar = findViewById(R.id.text_compare_progress);
         diffCanvasView = findViewById(R.id.text_diff_canvas);
-        wordWrap = getSharedPreferences(PREF_FILE, MODE_PRIVATE).getBoolean(PREF_WORD_WRAP, true);
+        SharedPreferences textPrefs = getSharedPreferences(PREF_FILE, MODE_PRIVATE);
+        String savedMode = textPrefs.getString(PREF_VIEW_MODE, ViewMode.SIDE_BY_SIDE.name());
+        try {
+            viewMode = ViewMode.valueOf(savedMode);
+        } catch (Exception ignored) {
+            viewMode = ViewMode.SIDE_BY_SIDE;
+        }
+        wordWrap = textPrefs.getBoolean(PREF_WORD_WRAP, true);
         diffCanvasView.setWordWrap(wordWrap);
+        diffListWrap = findViewById(R.id.text_diff_list_wrap);
         diffListView = findViewById(R.id.text_diff_list);
+        diffMinimapView = findViewById(R.id.text_diff_minimap);
+        if (diffMinimapView != null && diffListView != null) {
+            diffMinimapView.attach(diffListView);
+        }
         emptyView = findViewById(R.id.text_diff_empty);
         searchBar = findViewById(R.id.text_search_bar);
         searchInput = findViewById(R.id.text_search_input);
 
         diffAdapter = new DiffAdapter();
+        diffAdapter.setUnified(isUnified());
         diffListView.setLayoutManager(new LinearLayoutManager(this));
         diffListView.setAdapter(diffAdapter);
 
         setupSearchBar();
 
-        names1 = nameOf(getIntent().getStringExtra("file1"));
-        names2 = nameOf(getIntent().getStringExtra("file2"));
+        names1 = labelOf(getIntent(), "label1", getIntent().getStringExtra("file1"));
+        names2 = labelOf(getIntent(), "label2", getIntent().getStringExtra("file2"));
         ActionBar bar = getSupportActionBar();
         if (bar != null) {
             bar.setTitle(R.string.compare_text);
             String subtitle = names1;
             if (names2 != null && !names2.isEmpty()) subtitle = names1 + "  ⟷  " + names2;
             bar.setSubtitle(subtitle);
+        }
+        ParkedCompareTextState parked = takeParkedState(ParkedCompareTextState.class);
+        if (parked != null && parked.textLeft != null && parked.textRight != null) {
+            textLeft = parked.textLeft;
+            textRight = parked.textRight;
+            ignoreMode = parked.ignoreMode;
+            filterMode = parked.filterMode;
+            matchCase = parked.matchCase;
+            viewMode = parked.viewMode;
+            wordWrap = parked.wordWrap;
+            diffCanvasView.setWordWrap(wordWrap);
+            diffLines.clear();
+            diffLines.addAll(parked.diffLines);
+            applyFilter();
+            activeSearchQuery = parked.activeSearchQuery != null ? parked.activeSearchQuery : "";
+            lastSearchIndex = parked.lastSearchIndex;
+            diffCanvasView.setSearchQuery(activeSearchQuery, matchCase);
+            if (parked.searchBarVisible && searchBar != null && searchInput != null) {
+                searchBar.setVisibility(View.VISIBLE);
+                if (parked.searchInputText != null) searchInput.setText(parked.searchInputText);
+            }
+            progressBar.setVisibility(View.GONE);
+            diffContainer.setVisibility(View.VISIBLE);
+            if (parked.scrollPos >= 0 && isUnified() && parked.scrollPos < visibleLines.size()) {
+                scrollToDiffLine(parked.scrollPos);
+            } else if (parked.hunkCursor >= 0 && !isUnified() && parked.hunkCursor < diffHunkIndices.size()) {
+                currentDiffHunkCursor = parked.hunkCursor;
+                diffCanvasView.scrollToHunk(diffHunkIndices.get(currentDiffHunkCursor));
+                updateDiffCounterSubtitle();
+            }
+            return;
         }
         startCompare();
     }
@@ -153,6 +212,16 @@ public class CompareTextActivity extends BaseActivity {
         if (path == null) return "";
         int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
         return slash >= 0 ? path.substring(slash + 1) : path;
+    }
+
+    /**
+     * Subtitle label for one side. Callers that compare decoded cache files can
+     * pass a short label (for example the source APK name) so the subtitle does
+     * not ellipsize before reaching the second side.
+     */
+    private static String labelOf(Intent intent, String extra, String path) {
+        String label = intent.getStringExtra(extra);
+        return label != null && !label.isEmpty() ? label : nameOf(path);
     }
 
     // ==========================================
@@ -189,6 +258,8 @@ public class CompareTextActivity extends BaseActivity {
                     applyFilter();
                     progressBar.setVisibility(View.GONE);
                     diffContainer.setVisibility(View.VISIBLE);
+                    EditorLongPressHints.showMinimizeOnlyHint(
+                            CompareTextActivity.this, "compare_text", R.string.compare_text);
                 });
             } catch (Exception e) {
                 AppExecutors.runOnUiIfAlive(CompareTextActivity.this, () -> {
@@ -217,8 +288,19 @@ public class CompareTextActivity extends BaseActivity {
             try (ZipFile zf = new ZipFile(zipPath)) {
                 ZipEntry ze = zf.getEntry(path);
                 if (ze != null) {
-                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(zf.getInputStream(ze)))) {
-                        appendLines(lines, reader);
+                    try (BufferedInputStream bis = new BufferedInputStream(zf.getInputStream(ze), 65536)) {
+                        if (AbxUtil.isAbxStream(bis)) {
+                            return loadedFromString(AbxUtil.decodeToString(bis));
+                        }
+                        if (FileUtils.isAxml(bis)) {
+                            List<ResEntry> res = loadZipResources(zf);
+                            String decoded = new aXMLDecoder(bis, res).decodeAsString();
+                            decoded = ManifestPermissionCommenter.annotate(this, decoded, path);
+                            return loadedFromString(decoded);
+                        }
+                        try (BufferedReader reader = new BufferedReader(new InputStreamReader(bis))) {
+                            appendLines(lines, reader);
+                        }
                     }
                     return new LoadedText(lines, entryEndsWithNewline(zf, ze));
                 }
@@ -226,10 +308,44 @@ public class CompareTextActivity extends BaseActivity {
             return new LoadedText(lines, true);
         }
         File file = new File(path);
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(file)))) {
-            appendLines(lines, reader);
+        try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file), 65536)) {
+            if (AbxUtil.isAbxStream(bis)) {
+                return loadedFromString(AbxUtil.decodeToString(bis));
+            }
+            if (FileUtils.isAxml(bis)) {
+                String decoded = new aXMLDecoder(bis).decodeAsString();
+                decoded = ManifestPermissionCommenter.annotate(this, decoded, file.getName());
+                return loadedFromString(decoded);
+            }
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(bis))) {
+                appendLines(lines, reader);
+            }
         }
         return new LoadedText(lines, fileEndsWithNewline(file));
+    }
+
+    private static LoadedText loadedFromString(String text) throws Exception {
+        ArrayList<String> lines = new ArrayList<>();
+        if (text != null) {
+            try (BufferedReader reader = new BufferedReader(new StringReader(text))) {
+                appendLines(lines, reader);
+            }
+        }
+        boolean endsWithNewline = text != null && (text.endsWith("\n") || text.endsWith("\r"));
+        return new LoadedText(lines, endsWithNewline);
+    }
+
+    @Nullable
+    private static List<ResEntry> loadZipResources(ZipFile zf) {
+        try {
+            ZipEntry arsc = zf.getEntry("resources.arsc");
+            if (arsc == null) return null;
+            try (InputStream ris = zf.getInputStream(arsc)) {
+                return new ResourceTableParser(ris).parse();
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /** Last byte of a plain file, without loading it. readLine() also splits on CR. */
@@ -298,8 +414,10 @@ public class CompareTextActivity extends BaseActivity {
 
         List<DualDiffCanvasView.PaneLine> leftPane = new ArrayList<>();
         List<DualDiffCanvasView.PaneLine> rightPane = new ArrayList<>();
+        List<DiffRow.Tag> unifiedTags = new ArrayList<>(visibleLines.size());
         for (int i = 0; i < visibleLines.size(); i++) {
             TextDiffEngine.DiffLine line = visibleLines.get(i);
+            unifiedTags.add(line.tag);
             if (line.tag != DiffRow.Tag.EQUAL) diffPositions.add(i);
             if (line.oldNumber > 0) {
                 leftPane.add(new DualDiffCanvasView.PaneLine(line.oldLine, line.oldNumber));
@@ -316,6 +434,9 @@ public class CompareTextActivity extends BaseActivity {
         }
 
         diffCanvasView.setData(leftPane, rightPane, visibleHunks);
+        if (diffMinimapView != null) {
+            diffMinimapView.setDiffTags(unifiedTags);
+        }
         diffAdapter.setUnified(isUnified());
         diffAdapter.notifyDataSetChanged();
         syncActiveViewVisibility();
@@ -330,7 +451,11 @@ public class CompareTextActivity extends BaseActivity {
         boolean empty = visibleLines.isEmpty();
         boolean unified = isUnified();
         diffCanvasView.setVisibility(!empty && !unified ? View.VISIBLE : View.GONE);
-        diffListView.setVisibility(!empty && unified ? View.VISIBLE : View.GONE);
+        if (diffListWrap != null) {
+            diffListWrap.setVisibility(!empty && unified ? View.VISIBLE : View.GONE);
+        } else {
+            diffListView.setVisibility(!empty && unified ? View.VISIBLE : View.GONE);
+        }
         emptyView.setVisibility(empty ? View.VISIBLE : View.GONE);
         if (empty) {
             emptyView.setText(filterMode == TextDiffEngine.FilterMode.DIFFERENT
@@ -625,8 +750,96 @@ public class CompareTextActivity extends BaseActivity {
     // ==========================================
 
     @Override
+    protected String getMinimizeTitle() {
+        String detail = toolbar != null && toolbar.getSubtitle() != null
+                ? toolbar.getSubtitle().toString()
+                : MinimizedEditors.formatTitle(names1, names2);
+        return MinimizedEditors.composeLabel(this, R.string.compare_text, detail);
+    }
+
+    @Override
+    public MinimizedEditors.ParkedState createParkedStateForMinimize() {
+        if (textLeft == null || textRight == null) return null;
+        int scrollPos = isUnified() ? firstVisibleDiffLine() : -1;
+        boolean searchVisible = searchBar != null && searchBar.getVisibility() == View.VISIBLE;
+        String searchText = searchInput != null && searchInput.getText() != null
+                ? searchInput.getText().toString() : "";
+        return new ParkedCompareTextState(
+                textLeft,
+                textRight,
+                new ArrayList<>(diffLines),
+                ignoreMode,
+                filterMode,
+                matchCase,
+                viewMode,
+                wordWrap,
+                activeSearchQuery,
+                lastSearchIndex,
+                scrollPos,
+                currentDiffHunkCursor,
+                searchVisible,
+                searchText);
+    }
+
+    private static final class ParkedCompareTextState implements MinimizedEditors.ParkedState {
+        final LoadedText textLeft;
+        final LoadedText textRight;
+        final List<TextDiffEngine.DiffLine> diffLines;
+        final TextDiffEngine.IgnoreMode ignoreMode;
+        final TextDiffEngine.FilterMode filterMode;
+        final boolean matchCase;
+        final ViewMode viewMode;
+        final boolean wordWrap;
+        final String activeSearchQuery;
+        final int lastSearchIndex;
+        final int scrollPos;
+        final int hunkCursor;
+        final boolean searchBarVisible;
+        final String searchInputText;
+
+        ParkedCompareTextState(LoadedText textLeft,
+                               LoadedText textRight,
+                               List<TextDiffEngine.DiffLine> diffLines,
+                               TextDiffEngine.IgnoreMode ignoreMode,
+                               TextDiffEngine.FilterMode filterMode,
+                               boolean matchCase,
+                               ViewMode viewMode,
+                               boolean wordWrap,
+                               String activeSearchQuery,
+                               int lastSearchIndex,
+                               int scrollPos,
+                               int hunkCursor,
+                               boolean searchBarVisible,
+                               String searchInputText) {
+            this.textLeft = textLeft;
+            this.textRight = textRight;
+            this.diffLines = diffLines;
+            this.ignoreMode = ignoreMode;
+            this.filterMode = filterMode;
+            this.matchCase = matchCase;
+            this.viewMode = viewMode;
+            this.wordWrap = wordWrap;
+            this.activeSearchQuery = activeSearchQuery;
+            this.lastSearchIndex = lastSearchIndex;
+            this.scrollPos = scrollPos;
+            this.hunkCursor = hunkCursor;
+            this.searchBarVisible = searchBarVisible;
+            this.searchInputText = searchInputText;
+        }
+
+        @Override
+        public void discard() {
+            diffLines.clear();
+        }
+    }
+
+    @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(R.menu.menu_compare_text, menu);
+        if (toolbar != null) {
+            PopupMenus.installOverflowButtonLongClick(toolbar,
+                    () -> MinimizedEditors.minimize(this, getMinimizeTitle()));
+        }
         return true;
     }
 
@@ -768,6 +981,8 @@ public class CompareTextActivity extends BaseActivity {
 
     private void setViewMode(ViewMode mode) {
         viewMode = mode;
+        getSharedPreferences(PREF_FILE, MODE_PRIVATE).edit()
+                .putString(PREF_VIEW_MODE, mode.name()).apply();
         diffAdapter.setUnified(isUnified());
         diffAdapter.notifyDataSetChanged();
         syncActiveViewVisibility();
@@ -790,7 +1005,8 @@ public class CompareTextActivity extends BaseActivity {
         if (textLeft == null || textRight == null) return;
         progressBar.setVisibility(View.VISIBLE);
         diffCanvasView.setVisibility(View.GONE);
-        diffListView.setVisibility(View.GONE);
+        if (diffListWrap != null) diffListWrap.setVisibility(View.GONE);
+        else diffListView.setVisibility(View.GONE);
         AppExecutors.io().execute(() -> {
             try {
                 // Only the engine options change here, so the raw text is reused.
@@ -850,8 +1066,12 @@ public class CompareTextActivity extends BaseActivity {
                 side.newText.setText(DualDiffCanvasView.sanitizeDisplayText(line.newLine));
                 side.old.setBackgroundColor(backgroundColor(line.tag, true));
                 side.newText.setBackgroundColor(backgroundColor(line.tag, false));
+                side.old.setHorizontallyScrolling(!wordWrap);
+                side.newText.setHorizontallyScrolling(!wordWrap);
             } else if (holder instanceof UnifiedHolder unifiedHolder) {
                 bindUnified(unifiedHolder, line);
+                unifiedHolder.textOld.setHorizontallyScrolling(!wordWrap);
+                unifiedHolder.textNew.setHorizontallyScrolling(!wordWrap);
             }
         }
 

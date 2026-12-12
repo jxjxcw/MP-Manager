@@ -1,5 +1,6 @@
 package io.github.abdurazaaqmohammed.ui.editor;
 
+import io.github.abdurazaaqmohammed.ui.common.util.DialogUtil;
 import io.github.abdurazaaqmohammed.ui.main.FileIconSpec;
 import io.github.abdurazaaqmohammed.util.io.ProgressManager;
 import io.github.abdurazaaqmohammed.util.misc.ErrorUtil;
@@ -7,26 +8,45 @@ import io.github.abdurazaaqmohammed.data.prefs.SearchHistoryDropdown;
 import io.github.abdurazaaqmohammed.data.prefs.SearchHistoryHelper;
 
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.text.InputType;
+import android.text.Selection;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.BackgroundColorSpan;
+import android.util.TypedValue;
 import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
+import android.widget.OverScroller;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.appcompat.app.ActionBar;
 import androidx.appcompat.app.AlertDialog;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -40,12 +60,15 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -60,6 +83,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.BiPredicate;
 import java.util.zip.ZipEntry;
@@ -67,7 +92,9 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import io.github.abdurazaaqmohammed.MPManager.R;
+import io.github.abdurazaaqmohammed.data.prefs.MinimizedEditors;
 import io.github.abdurazaaqmohammed.ui.common.base.BaseActivity;
+import io.github.abdurazaaqmohammed.ui.common.util.PopupMenus;
 import io.github.abdurazaaqmohammed.domain.files.FileSorting;
 import io.github.abdurazaaqmohammed.feature.dex.DexCompareEngine;
 import io.github.codehasan.colorpicker.extensions.Extensions;
@@ -104,7 +131,7 @@ public class CompareDexActivity extends BaseActivity {
     /** Layout used by the diff view. */
     private enum ViewMode {AUTO, SIDE_BY_SIDE, UNIFIED}
 
-    private final DexCompareEngine engine = new DexCompareEngine();
+    private DexCompareEngine engine = new DexCompareEngine();
     private final List<DexCompareEngine.ComparedClass> allClasses = new ArrayList<>();
     private final List<DexCompareEngine.ComparedClass> shownClasses = new ArrayList<>();
     private final List<DiffLine> diffLines = new ArrayList<>();
@@ -112,15 +139,38 @@ public class CompareDexActivity extends BaseActivity {
     private final List<Integer> diffPositions = new ArrayList<>();
     private DexCompareEngine.Options compareOptions = new DexCompareEngine.Options();
 
+    private static final String PREF_FILE = "compare_dex_prefs";
+    private static final String PREF_VIEW_MODE = "view_mode";
+    private static final String PREF_WORD_WRAP = "word_wrap";
+
     private boolean hideAdded;
     private boolean hideRemoved;
     private boolean hideChanged;
     private IgnoreMode ignoreMode = IgnoreMode.NONE;
     private boolean matchCase = true;
     private ViewMode viewMode = ViewMode.SIDE_BY_SIDE;
+    private boolean wordWrap = true;
+    private int horizontalScrollX = 0;
+    private int maxLineLength = 0;
+    private final Paint textMeasurePaint = new Paint();
+    private OverScroller horizontalScroller;
+
+    private final Runnable horizontalFlingRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (horizontalScroller != null && horizontalScroller.computeScrollOffset()) {
+                applyHorizontalScroll(horizontalScroller.getCurrX());
+                if (diffListView != null) diffListView.postOnAnimation(this);
+            } else if (selectionOverlay != null && !selectionOverlay.isDragging()) {
+                selectionOverlay.revealActionMode();
+            }
+        }
+    };
 
     private boolean diffScreen;
     private String currentType;
+    private String currentLeftSmali = "";
+    private String currentRightSmali = "";
     private int lastSearchIndex = -1;
 
     private MaterialToolbar toolbar;
@@ -130,6 +180,9 @@ public class CompareDexActivity extends BaseActivity {
     private ProgressBar progressBar;
     private RecyclerView classListView;
     private RecyclerView diffListView;
+    private DiffSelectionOverlayView selectionOverlay;
+    private DiffMinimapScrollerView diffMinimapView;
+    private int selectionHighlightColor = 0x668C7BB8;
     private TreeAdapter treeAdapter;
     private DiffAdapter diffAdapter;
     private View searchBar;
@@ -210,16 +263,317 @@ public class CompareDexActivity extends BaseActivity {
         classListView.setLayoutManager(new LinearLayoutManager(this));
         classListView.setAdapter(treeAdapter);
 
+        SharedPreferences prefs = getSharedPreferences(PREF_FILE, MODE_PRIVATE);
+        String savedMode = prefs.getString(PREF_VIEW_MODE, ViewMode.SIDE_BY_SIDE.name());
+        try {
+            viewMode = ViewMode.valueOf(savedMode);
+        } catch (Exception ignored) {
+            viewMode = ViewMode.SIDE_BY_SIDE;
+        }
+        wordWrap = prefs.getBoolean(PREF_WORD_WRAP, true);
+
+        textMeasurePaint.setTypeface(Typeface.MONOSPACE);
+        textMeasurePaint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, getResources().getDisplayMetrics()));
+        horizontalScroller = new OverScroller(this);
+
         diffAdapter = new DiffAdapter();
+        diffAdapter.setUnified(isUnified());
         diffListView.setLayoutManager(new LinearLayoutManager(this));
         diffListView.setAdapter(diffAdapter);
+        setupHorizontalScroll();
+
+        TypedValue highlightTv = new TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.textColorHighlight, highlightTv, true)) {
+            if (highlightTv.resourceId != 0) {
+                selectionHighlightColor = androidx.core.content.ContextCompat.getColor(this, highlightTv.resourceId);
+            } else if (highlightTv.data != 0) {
+                selectionHighlightColor = highlightTv.data;
+            }
+        }
+        selectionOverlay = findViewById(R.id.dex_diff_selection_overlay);
+        if (selectionOverlay != null) {
+            selectionOverlay.attach(diffListView, createSelectionHost());
+        }
+        diffMinimapView = findViewById(R.id.dex_diff_minimap);
+        if (diffMinimapView != null && diffListView != null) {
+            diffMinimapView.attach(diffListView);
+        }
 
         setupSearchBar();
 
         names1 = joinNames(getIntent().getStringArrayListExtra(EXTRA_NAMES1));
         names2 = joinNames(getIntent().getStringArrayListExtra(EXTRA_NAMES2));
         updateListSubtitle();
+        ParkedCompareDexState parked = takeParkedState(ParkedCompareDexState.class);
+        if (parked != null) {
+            if (parked.engine != null) engine = parked.engine;
+            engine.setOptions(compareOptions);
+            mtcrFilePath = parked.mtcrFilePath;
+            mtcrZipFile = parked.mtcrZipFile;
+            if (parked.names1 != null) names1 = parked.names1;
+            if (parked.names2 != null) names2 = parked.names2;
+            hideAdded = parked.hideAdded;
+            hideRemoved = parked.hideRemoved;
+            hideChanged = parked.hideChanged;
+            ignoreMode = parked.ignoreMode;
+            matchCase = parked.matchCase;
+            viewMode = parked.viewMode;
+            wordWrap = parked.wordWrap;
+            allClasses.clear();
+            allClasses.addAll(parked.allClasses);
+            updateListSubtitle();
+            applyFilter();
+            progressBar.setVisibility(View.GONE);
+            if (parked.diffScreen && parked.currentType != null) {
+                diffScreen = true;
+                currentType = parked.currentType;
+                currentLeftSmali = parked.currentLeftSmali != null ? parked.currentLeftSmali : "";
+                currentRightSmali = parked.currentRightSmali != null ? parked.currentRightSmali : "";
+                diffLines.clear();
+                diffLines.addAll(parked.diffLines);
+                maxLineLength = 0;
+                for (DiffLine l : diffLines) {
+                    if (l.oldLine != null && l.oldLine.length() > maxLineLength) maxLineLength = l.oldLine.length();
+                    if (l.newLine != null && l.newLine.length() > maxLineLength) maxLineLength = l.newLine.length();
+                }
+                diffPositions.clear();
+                List<DiffRow.Tag> tags = new ArrayList<>(diffLines.size());
+                for (int i = 0; i < diffLines.size(); i++) {
+                    DiffRow.Tag tag = diffLines.get(i).tag;
+                    tags.add(tag);
+                    if (tag != DiffRow.Tag.EQUAL) diffPositions.add(i);
+                }
+                if (diffMinimapView != null) diffMinimapView.setDiffTags(tags);
+                diffAdapter.setUnified(isUnified());
+                diffAdapter.notifyDataSetChanged();
+                listContainer.setVisibility(View.GONE);
+                diffContainer.setVisibility(View.VISIBLE);
+                diffListView.setVisibility(View.VISIBLE);
+                if (actionBar != null) {
+                    String title = currentType.startsWith("L") && currentType.endsWith(";")
+                            ? currentType.substring(1, currentType.length() - 1) : currentType;
+                    actionBar.setTitle(title);
+                    actionBar.setSubtitle(null);
+                }
+                activeSearchQuery = parked.activeSearchQuery != null ? parked.activeSearchQuery : "";
+                lastSearchIndex = parked.lastSearchIndex;
+                if (parked.searchBarVisible && searchBar != null && searchInput != null) {
+                    searchBar.setVisibility(View.VISIBLE);
+                    if (parked.searchInputText != null) searchInput.setText(parked.searchInputText);
+                }
+                if (parked.scrollPos >= 0 && parked.scrollPos < diffLines.size()) {
+                    scrollToDiffLine(parked.scrollPos);
+                }
+                invalidateOptionsMenu();
+            } else if (parked.scrollPos >= 0 && parked.scrollPos < treeAdapter.getItemCount()) {
+                classListView.scrollToPosition(parked.scrollPos);
+            }
+            return;
+        }
         startCompare();
+    }
+
+    // ==========================================
+    // Horizontal scrolling & word wrap
+    // ==========================================
+
+    private void applyHorizontalScroll(int scrollX) {
+        horizontalScrollX = scrollX;
+        if (diffListView == null) return;
+        int childCount = diffListView.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            View child = diffListView.getChildAt(i);
+            RecyclerView.ViewHolder holder = diffListView.getChildViewHolder(child);
+            if (holder instanceof DiffAdapter.SideHolder side) {
+                if (side.old.getScrollX() != scrollX) side.old.scrollTo(scrollX, 0);
+                if (side.newText.getScrollX() != scrollX) side.newText.scrollTo(scrollX, 0);
+            } else if (holder instanceof DiffAdapter.UnifiedHolder unified) {
+                if (unified.textOld.getScrollX() != scrollX) unified.textOld.scrollTo(scrollX, 0);
+                if (unified.textNew.getScrollX() != scrollX) unified.textNew.scrollTo(scrollX, 0);
+            }
+        }
+        if (selectionOverlay != null) {
+            selectionOverlay.invalidate();
+        }
+    }
+
+    private int computeMaxScrollX() {
+        if (wordWrap || maxLineLength <= 0 || diffListView == null) return 0;
+        int viewWidth = diffListView.getWidth();
+        if (viewWidth <= 0) return 0;
+        float density = getResources().getDisplayMetrics().density;
+        float charW = textMeasurePaint.measureText("M");
+        float maxTextPx = maxLineLength * charW;
+        int contentWidth;
+        if (isUnified()) {
+            contentWidth = Math.max(1, viewWidth - Math.round(54f * density));
+        } else {
+            contentWidth = Math.max(1, (viewWidth - Math.round(70f * density)) / 2);
+        }
+        int margin = Math.round(48f * density);
+        return Math.max(0, Math.round(maxTextPx - contentWidth + margin));
+    }
+
+    private void setWordWrap(boolean wrap) {
+        wordWrap = wrap;
+        getSharedPreferences(PREF_FILE, MODE_PRIVATE).edit()
+                .putBoolean(PREF_WORD_WRAP, wordWrap).apply();
+        if (wordWrap) {
+            horizontalScrollX = 0;
+            if (horizontalScroller != null) horizontalScroller.abortAnimation();
+            if (diffListView != null) diffListView.removeCallbacks(horizontalFlingRunnable);
+            applyHorizontalScroll(0);
+        } else {
+            horizontalScrollX = Math.min(horizontalScrollX, computeMaxScrollX());
+            applyHorizontalScroll(horizontalScrollX);
+        }
+        diffAdapter.notifyDataSetChanged();
+    }
+
+    private void setupHorizontalScroll() {
+        final int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        final int minFlingVelocity = ViewConfiguration.get(this).getScaledMinimumFlingVelocity();
+        final int maxFlingVelocity = ViewConfiguration.get(this).getScaledMaximumFlingVelocity();
+
+        diffListView.addOnItemTouchListener(new RecyclerView.OnItemTouchListener() {
+            private float downX;
+            private float downY;
+            private float lastX;
+            private boolean isDraggingHorizontal;
+            private VelocityTracker velocityTracker;
+
+            private void recycleTracker() {
+                if (velocityTracker != null) {
+                    velocityTracker.recycle();
+                    velocityTracker = null;
+                }
+            }
+
+            @Override
+            public boolean onInterceptTouchEvent(@NonNull RecyclerView rv, @NonNull MotionEvent e) {
+                if (wordWrap) return false;
+                if (selectionOverlay != null && selectionOverlay.isDragging()) {
+                    return false;
+                }
+
+                if (velocityTracker == null) {
+                    velocityTracker = VelocityTracker.obtain();
+                }
+                velocityTracker.addMovement(e);
+
+                int action = e.getActionMasked();
+                switch (action) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        downX = e.getX();
+                        downY = e.getY();
+                        lastX = downX;
+                        isDraggingHorizontal = false;
+                        if (horizontalScroller != null && !horizontalScroller.isFinished()) {
+                            horizontalScroller.abortAnimation();
+                            rv.removeCallbacks(horizontalFlingRunnable);
+                            isDraggingHorizontal = true;
+                            if (selectionOverlay != null) {
+                                selectionOverlay.cancelPendingGesture();
+                                selectionOverlay.hideActionModeTemporarily(2500);
+                            }
+                            if (rv.getParent() != null) {
+                                rv.getParent().requestDisallowInterceptTouchEvent(true);
+                            }
+                            return true;
+                        }
+                    }
+                    case MotionEvent.ACTION_MOVE -> {
+                        float dx = e.getX() - downX;
+                        float dy = e.getY() - downY;
+                        if (!isDraggingHorizontal) {
+                            if (selectionOverlay != null && Math.hypot(dx, dy) > touchSlop * 0.5f) {
+                                selectionOverlay.cancelPendingGesture();
+                            }
+                            if (computeMaxScrollX() > 0 && Math.abs(dx) > touchSlop * 0.75f && Math.abs(dx) > Math.abs(dy)) {
+                                isDraggingHorizontal = true;
+                                lastX = e.getX();
+                                if (selectionOverlay != null) {
+                                    selectionOverlay.cancelPendingGesture();
+                                    selectionOverlay.hideActionModeTemporarily(2500);
+                                }
+                                if (rv.getParent() != null) {
+                                    rv.getParent().requestDisallowInterceptTouchEvent(true);
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                    case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        isDraggingHorizontal = false;
+                        recycleTracker();
+                    }
+                }
+                return isDraggingHorizontal;
+            }
+
+            @Override
+            public void onTouchEvent(@NonNull RecyclerView rv, @NonNull MotionEvent e) {
+                if (wordWrap) return;
+                if (velocityTracker == null) {
+                    velocityTracker = VelocityTracker.obtain();
+                }
+                velocityTracker.addMovement(e);
+
+                int action = e.getActionMasked();
+                switch (action) {
+                    case MotionEvent.ACTION_MOVE -> {
+                        float curX = e.getX();
+                        float deltaX = lastX - curX;
+                        lastX = curX;
+                        if (isDraggingHorizontal) {
+                            int maxScroll = computeMaxScrollX();
+                            int targetScroll = Math.max(0, Math.min(maxScroll, horizontalScrollX + Math.round(deltaX)));
+                            if (targetScroll != horizontalScrollX) {
+                                applyHorizontalScroll(targetScroll);
+                            }
+                        }
+                    }
+                    case MotionEvent.ACTION_UP -> {
+                        boolean flinging = false;
+                        if (isDraggingHorizontal) {
+                            velocityTracker.computeCurrentVelocity(1000, maxFlingVelocity);
+                            float vx = velocityTracker.getXVelocity();
+                            if (Math.abs(vx) > minFlingVelocity) {
+                                int maxScroll = computeMaxScrollX();
+                                horizontalScroller.fling(horizontalScrollX, 0, (int) -vx, 0, 0, maxScroll, 0, 0);
+                                rv.postOnAnimation(horizontalFlingRunnable);
+                                flinging = true;
+                            }
+                        }
+                        if (!flinging && selectionOverlay != null && !selectionOverlay.isDragging()) {
+                            selectionOverlay.revealActionMode();
+                        }
+                        isDraggingHorizontal = false;
+                        recycleTracker();
+                    }
+                    case MotionEvent.ACTION_CANCEL -> {
+                        if (selectionOverlay != null && !selectionOverlay.isDragging()) {
+                            selectionOverlay.revealActionMode();
+                        }
+                        isDraggingHorizontal = false;
+                        recycleTracker();
+                    }
+                }
+            }
+
+            @Override
+            public void onRequestDisallowInterceptTouchEvent(boolean disallowIntercept) {
+            }
+        });
+
+        diffListView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (!wordWrap && (right - left != oldRight - oldLeft)) {
+                int maxScroll = computeMaxScrollX();
+                if (horizontalScrollX > maxScroll) {
+                    applyHorizontalScroll(maxScroll);
+                }
+            }
+        });
     }
 
     // ==========================================
@@ -342,7 +696,8 @@ public class CompareDexActivity extends BaseActivity {
             mtcrFilePath = getIntent().getStringExtra(EXTRA_MTCR_FILE);
         } else if (getIntent().getData() != null && getIntent().getData().getPath() != null) {
             String path = getIntent().getData().getPath();
-            if (path.endsWith(".mtcr") || path.endsWith(".dexdiff")) {
+            String lower = path.toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".mtcr") || lower.endsWith(".dexdiff")) {
                 mtcrFilePath = path;
             }
         }
@@ -394,6 +749,10 @@ public class CompareDexActivity extends BaseActivity {
                     allClasses.addAll(differences);
                     applyFilter();
                     progressBar.setVisibility(View.GONE);
+                    EditorLongPressHints.showIfNeeded(CompareDexActivity.this, "compare_dex", R.string.compare_dex,
+                            EditorLongPressHints.minimizeHint(),
+                            EditorLongPressHints.hint(R.string.lp_target_export_compare, R.string.lp_action_export_saf),
+                            EditorLongPressHints.hint(R.string.lp_target_compare_dex_row, R.string.lp_action_compare_dex_copy));
                 });
             } catch (Exception e) {
                 AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
@@ -458,6 +817,10 @@ public class CompareDexActivity extends BaseActivity {
                     allClasses.addAll(list);
                     applyFilter();
                     progressBar.setVisibility(View.GONE);
+                    EditorLongPressHints.showIfNeeded(CompareDexActivity.this, "compare_dex", R.string.compare_dex,
+                            EditorLongPressHints.minimizeHint(),
+                            EditorLongPressHints.hint(R.string.lp_target_export_compare, R.string.lp_action_export_saf),
+                            EditorLongPressHints.hint(R.string.lp_target_compare_dex_row, R.string.lp_action_compare_dex_copy));
                 });
             } catch (Exception e) {
                 AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
@@ -503,6 +866,8 @@ public class CompareDexActivity extends BaseActivity {
 
     private void openDiff(DexCompareEngine.ComparedClass item) {
         currentType = item.type;
+        currentLeftSmali = "";
+        currentRightSmali = "";
         diffScreen = true;
         lastSearchIndex = -1;
         activeSearchQuery = "";
@@ -520,6 +885,7 @@ public class CompareDexActivity extends BaseActivity {
 
     private void rebuildDiff() {
         if (currentType == null) return;
+        if (selectionOverlay != null) selectionOverlay.clearSelection();
         progressBar.setVisibility(View.VISIBLE);
         diffListView.setVisibility(View.GONE);
         final String type = currentType;
@@ -537,17 +903,35 @@ public class CompareDexActivity extends BaseActivity {
                     left = engine.smaliLeft(type);
                     right = engine.smaliRight(type);
                 }
-                final List<DiffLine> built = buildDiff(left, right);
+                final String loadedLeft = left == null ? "" : left;
+                final String loadedRight = right == null ? "" : right;
+                final List<DiffLine> built = buildDiff(loadedLeft, loadedRight);
                 AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
                     if (!type.equals(currentType)) return;
+                    currentLeftSmali = loadedLeft;
+                    currentRightSmali = loadedRight;
                     diffLines.clear();
                     diffLines.addAll(built);
+                    maxLineLength = 0;
+                    for (DiffLine l : built) {
+                        if (l.oldLine != null && l.oldLine.length() > maxLineLength) maxLineLength = l.oldLine.length();
+                        if (l.newLine != null && l.newLine.length() > maxLineLength) maxLineLength = l.newLine.length();
+                    }
+                    horizontalScrollX = 0;
+                    applyHorizontalScroll(0);
                     diffPositions.clear();
+                    List<DiffRow.Tag> tags = new ArrayList<>(diffLines.size());
                     for (int i = 0; i < diffLines.size(); i++) {
-                        if (diffLines.get(i).tag != DiffRow.Tag.EQUAL) diffPositions.add(i);
+                        DiffRow.Tag tag = diffLines.get(i).tag;
+                        tags.add(tag);
+                        if (tag != DiffRow.Tag.EQUAL) diffPositions.add(i);
+                    }
+                    if (diffMinimapView != null) {
+                        diffMinimapView.setDiffTags(tags);
                     }
                     diffAdapter.setUnified(isUnified());
                     diffAdapter.notifyDataSetChanged();
+                    invalidateOptionsMenu();
                     progressBar.setVisibility(View.GONE);
                     diffListView.setVisibility(View.VISIBLE);
                     lastSearchIndex = -1;
@@ -776,6 +1160,10 @@ public class CompareDexActivity extends BaseActivity {
 
     private void handleBack() {
         if (diffScreen) {
+            if (selectionOverlay != null && selectionOverlay.hasActiveSelection()) {
+                selectionOverlay.clearSelection();
+                return;
+            }
             diffScreen = false;
             closeSearchBar();
             diffContainer.setVisibility(View.GONE);
@@ -793,9 +1181,146 @@ public class CompareDexActivity extends BaseActivity {
     }
 
     @Override
+    protected String getMinimizeTitle() {
+        String detail = null;
+        if (toolbar != null && toolbar.getSubtitle() != null) {
+            detail = toolbar.getSubtitle().toString();
+        } else if (!TextUtils.isEmpty(names1)) {
+            detail = !TextUtils.isEmpty(names2) ? (names1 + "  ⟷  " + names2) : names1;
+        }
+        return MinimizedEditors.composeLabel(this, R.string.compare_dex, detail);
+    }
+
+    @Override
+    public MinimizedEditors.ParkedState createParkedStateForMinimize() {
+        int scrollPos = 0;
+        RecyclerView activeList = diffScreen ? diffListView : classListView;
+        if (activeList != null && activeList.getLayoutManager() instanceof LinearLayoutManager lm) {
+            scrollPos = Math.max(0, lm.findFirstVisibleItemPosition());
+        }
+        boolean searchVisible = searchBar != null && searchBar.getVisibility() == View.VISIBLE;
+        String searchText = searchInput != null && searchInput.getText() != null
+                ? searchInput.getText().toString() : "";
+        return new ParkedCompareDexState(
+                engine,
+                mtcrZipFile,
+                mtcrFilePath,
+                names1,
+                names2,
+                new ArrayList<>(allClasses),
+                hideAdded,
+                hideRemoved,
+                hideChanged,
+                ignoreMode,
+                matchCase,
+                viewMode,
+                wordWrap,
+                diffScreen,
+                currentType,
+                currentLeftSmali,
+                currentRightSmali,
+                new ArrayList<>(diffLines),
+                lastSearchIndex,
+                activeSearchQuery,
+                scrollPos,
+                searchVisible,
+                searchText);
+    }
+
+    private static final class ParkedCompareDexState implements MinimizedEditors.ParkedState {
+        final DexCompareEngine engine;
+        final ZipFile mtcrZipFile;
+        final String mtcrFilePath;
+        final String names1;
+        final String names2;
+        final List<DexCompareEngine.ComparedClass> allClasses;
+        final boolean hideAdded;
+        final boolean hideRemoved;
+        final boolean hideChanged;
+        final IgnoreMode ignoreMode;
+        final boolean matchCase;
+        final ViewMode viewMode;
+        final boolean wordWrap;
+        final boolean diffScreen;
+        final String currentType;
+        final String currentLeftSmali;
+        final String currentRightSmali;
+        final List<DiffLine> diffLines;
+        final int lastSearchIndex;
+        final String activeSearchQuery;
+        final int scrollPos;
+        final boolean searchBarVisible;
+        final String searchInputText;
+
+        ParkedCompareDexState(DexCompareEngine engine, ZipFile mtcrZipFile, String mtcrFilePath,
+                              String names1, String names2,
+                              List<DexCompareEngine.ComparedClass> allClasses,
+                              boolean hideAdded, boolean hideRemoved, boolean hideChanged,
+                              IgnoreMode ignoreMode, boolean matchCase, ViewMode viewMode,
+                              boolean wordWrap, boolean diffScreen, String currentType,
+                              String currentLeftSmali, String currentRightSmali,
+                              List<DiffLine> diffLines, int lastSearchIndex,
+                              String activeSearchQuery, int scrollPos,
+                              boolean searchBarVisible, String searchInputText) {
+            this.engine = engine;
+            this.mtcrZipFile = mtcrZipFile;
+            this.mtcrFilePath = mtcrFilePath;
+            this.names1 = names1;
+            this.names2 = names2;
+            this.allClasses = allClasses;
+            this.hideAdded = hideAdded;
+            this.hideRemoved = hideRemoved;
+            this.hideChanged = hideChanged;
+            this.ignoreMode = ignoreMode;
+            this.matchCase = matchCase;
+            this.viewMode = viewMode;
+            this.wordWrap = wordWrap;
+            this.diffScreen = diffScreen;
+            this.currentType = currentType;
+            this.currentLeftSmali = currentLeftSmali;
+            this.currentRightSmali = currentRightSmali;
+            this.diffLines = diffLines;
+            this.lastSearchIndex = lastSearchIndex;
+            this.activeSearchQuery = activeSearchQuery;
+            this.scrollPos = scrollPos;
+            this.searchBarVisible = searchBarVisible;
+            this.searchInputText = searchInputText;
+        }
+
+        @Override
+        public void discard() {
+            allClasses.clear();
+            diffLines.clear();
+            if (mtcrZipFile != null) {
+                try {
+                    mtcrZipFile.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(diffScreen ? R.menu.menu_compare_dex_diff : R.menu.menu_compare_dex_list, menu);
+        if (toolbar != null) {
+            PopupMenus.installOverflowButtonLongClick(toolbar,
+                    () -> MinimizedEditors.minimize(this, getMinimizeTitle()));
+            if (!diffScreen) {
+                toolbar.post(() -> PopupMenus.installOverflowItemLongClick(
+                        toolbar, R.id.action_export_compare_result, this::exportMtcrWithPicker));
+            }
+        }
         return true;
+    }
+
+    @Override
+    public boolean onMenuOpened(int featureId, Menu menu) {
+        if (!diffScreen && toolbar != null) {
+            toolbar.post(() -> PopupMenus.attachOpenOverflowItemLongClick(
+                    toolbar, R.id.action_export_compare_result, this::exportMtcrWithPicker));
+        }
+        return super.onMenuOpened(featureId, menu);
     }
 
     @Override
@@ -820,10 +1345,23 @@ public class CompareDexActivity extends BaseActivity {
             MenuItem match = menu.findItem(R.id.action_match_case);
             if (match != null) match.setChecked(matchCase);
 
+            MenuItem wrap = menu.findItem(R.id.action_word_wrap);
+            if (wrap != null) wrap.setChecked(wordWrap);
+
             MenuItem prevDiff = menu.findItem(R.id.action_prev_diff);
             MenuItem nextDiff = menu.findItem(R.id.action_next_diff);
             if (prevDiff != null) prevDiff.setEnabled(!diffPositions.isEmpty());
             if (nextDiff != null) nextDiff.setEnabled(!diffPositions.isEmpty());
+
+            MenuItem copyDiff = menu.findItem(R.id.action_copy_diff);
+            MenuItem selectText = menu.findItem(R.id.action_copy_select_text);
+            MenuItem copyOld = menu.findItem(R.id.action_copy_old);
+            MenuItem copyNew = menu.findItem(R.id.action_copy_new);
+            boolean hasLines = !diffLines.isEmpty();
+            if (copyDiff != null) copyDiff.setEnabled(hasLines);
+            if (selectText != null) selectText.setEnabled(hasLines);
+            if (copyOld != null) copyOld.setEnabled(!TextUtils.isEmpty(currentLeftSmali));
+            if (copyNew != null) copyNew.setEnabled(!TextUtils.isEmpty(currentRightSmali));
         } else {
             MenuItem added = menu.findItem(R.id.action_hide_added);
             MenuItem removed = menu.findItem(R.id.action_hide_removed);
@@ -909,12 +1447,37 @@ public class CompareDexActivity extends BaseActivity {
             rebuildDiff();
             return true;
         }
+        if (id == R.id.action_word_wrap) {
+            setWordWrap(!wordWrap);
+            item.setChecked(wordWrap);
+            return true;
+        }
         if (id == R.id.action_diff_search) {
             openSearchBar();
             return true;
         }
         if (id == R.id.action_diff_jump) {
             showJumpDialog();
+            return true;
+        }
+        if (id == R.id.action_copy_select_text) {
+            showSelectableDiffDialog();
+            return true;
+        }
+        if (id == R.id.action_copy_diff) {
+            copyTextWithNotice(buildDiffClipboardText(), getString(R.string.copied_to_clipboard, getString(R.string.copy_diff)));
+            return true;
+        }
+        if (id == R.id.action_copy_old) {
+            if (!TextUtils.isEmpty(currentLeftSmali)) {
+                copyTextWithNotice(currentLeftSmali, getString(R.string.copied_to_clipboard, getString(R.string.copy_old_smali)));
+            }
+            return true;
+        }
+        if (id == R.id.action_copy_new) {
+            if (!TextUtils.isEmpty(currentRightSmali)) {
+                copyTextWithNotice(currentRightSmali, getString(R.string.copied_to_clipboard, getString(R.string.copy_new_smali)));
+            }
             return true;
         }
         if (id == R.id.action_prev_diff) {
@@ -928,11 +1491,214 @@ public class CompareDexActivity extends BaseActivity {
         return super.onOptionsItemSelected(item);
     }
 
+    private void copyTextWithNotice(@NonNull String text, @NonNull String notice) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("dex_compare", text));
+        }
+        Extensions.showMessage(this, notice);
+    }
+
+    @NonNull
+    private String buildDiffClipboardText() {
+        StringBuilder sb = new StringBuilder();
+        for (DiffLine line : diffLines) {
+            switch (line.tag) {
+                case DELETE -> sb.append("- ").append(line.oldLine).append('\n');
+                case INSERT -> sb.append("+ ").append(line.newLine).append('\n');
+                case CHANGE -> {
+                    sb.append("- ").append(line.oldLine).append('\n');
+                    sb.append("+ ").append(line.newLine).append('\n');
+                }
+                default -> sb.append("  ").append(line.oldLine).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private void showSelectableDiffDialog() {
+        if (diffLines.isEmpty()) return;
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        for (DiffLine line : diffLines) {
+            switch (line.tag) {
+                case DELETE -> appendDiffSpanLine(sb, "- " + line.oldLine, BG_DELETED);
+                case INSERT -> appendDiffSpanLine(sb, "+ " + line.newLine, BG_INSERTED);
+                case CHANGE -> {
+                    appendDiffSpanLine(sb, "- " + line.oldLine, BG_DELETED);
+                    appendDiffSpanLine(sb, "+ " + line.newLine, BG_INSERTED);
+                }
+                default -> appendDiffSpanLine(sb, "  " + line.oldLine, 0);
+            }
+        }
+        TextView tv = new TextView(this);
+        int pad = Math.round(12 * getResources().getDisplayMetrics().density);
+        tv.setPadding(pad, pad, pad, pad);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(11f);
+        tv.setTextColor(MaterialColors.getColor(this,
+                com.google.android.material.R.attr.colorOnSurface, 0xFFFFFFFF));
+        tv.setTextIsSelectable(true);
+        tv.setText(sb, TextView.BufferType.SPANNABLE);
+
+        HorizontalScrollView hScroll = new HorizontalScrollView(this);
+        hScroll.setFillViewport(true);
+        hScroll.addView(tv);
+        ScrollView vScroll = new ScrollView(this);
+        vScroll.addView(hScroll);
+
+        String title = currentType != null
+                ? (currentType.startsWith("L") && currentType.endsWith(";")
+                        ? currentType.substring(1, currentType.length() - 1) : currentType)
+                : getString(R.string.select_copy_text);
+
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle(title)
+                .setView(vScroll)
+                .setNeutralButton(R.string.translation_select_all, null)
+                .setPositiveButton(android.R.string.copy, (d, w) -> {
+                    int start = tv.getSelectionStart();
+                    int end = tv.getSelectionEnd();
+                    CharSequence content = tv.getText();
+                    String toCopy = (start >= 0 && end > start && content != null)
+                            ? content.subSequence(start, end).toString()
+                            : (content != null ? content.toString() : "");
+                    copyTextWithNotice(toCopy, getString(R.string.copied_to_clipboard, getString(android.R.string.copy)));
+                })
+                .setNegativeButton(R.string.close, null)
+                .show();
+        DialogUtil.keepButtonsHorizontal(dialog);
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            tv.requestFocus();
+            CharSequence content = tv.getText();
+            if (content instanceof Spannable sp) {
+                Selection.selectAll(sp);
+            }
+        });
+    }
+
+    private static void appendDiffSpanLine(SpannableStringBuilder sb, String line, int bgColor) {
+        int start = sb.length();
+        sb.append(line).append('\n');
+        if (bgColor != 0) {
+            sb.setSpan(new BackgroundColorSpan(bgColor), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+    }
+
     private void setViewMode(ViewMode mode) {
+        if (selectionOverlay != null) selectionOverlay.clearSelection();
         viewMode = mode;
+        getSharedPreferences(PREF_FILE, MODE_PRIVATE).edit()
+                .putString(PREF_VIEW_MODE, mode.name()).apply();
         diffAdapter.setUnified(isUnified());
+        if (!wordWrap) {
+            horizontalScrollX = Math.min(horizontalScrollX, computeMaxScrollX());
+            applyHorizontalScroll(horizontalScrollX);
+        }
         diffAdapter.notifyDataSetChanged();
         invalidateOptionsMenu();
+    }
+
+    private DiffSelectionOverlayView.Host createSelectionHost() {
+        return new DiffSelectionOverlayView.Host() {
+            @Override
+            public int getRowCount() {
+                return diffLines.size();
+            }
+
+            @Override
+            public boolean isUnifiedMode() {
+                return isUnified();
+            }
+
+            @Override
+            public boolean isLineAvailable(int row, int side, int subLine) {
+                if (row < 0 || row >= diffLines.size()) return false;
+                DiffLine line = diffLines.get(row);
+                if (side == DiffColumnSelection.SIDE_LEFT) {
+                    return line.tag != DiffRow.Tag.INSERT;
+                }
+                if (side == DiffColumnSelection.SIDE_RIGHT) {
+                    return line.tag != DiffRow.Tag.DELETE;
+                }
+                if (side == DiffColumnSelection.SIDE_UNIFIED) {
+                    if (line.tag == DiffRow.Tag.EQUAL || line.tag == DiffRow.Tag.DELETE) return subLine == 0;
+                    if (line.tag == DiffRow.Tag.INSERT) return subLine == 1;
+                    return subLine == 0 || subLine == 1;
+                }
+                return false;
+            }
+
+            @NonNull
+            @Override
+            public String getLineText(int row, int side, int subLine) {
+                if (row < 0 || row >= diffLines.size()) return "";
+                DiffLine line = diffLines.get(row);
+                if (side == DiffColumnSelection.SIDE_LEFT) {
+                    return line.oldLine == null ? "" : line.oldLine;
+                }
+                if (side == DiffColumnSelection.SIDE_RIGHT) {
+                    return line.newLine == null ? "" : line.newLine;
+                }
+                String txt = subLine == 1 ? line.newLine : line.oldLine;
+                return txt == null ? "" : txt;
+            }
+
+            @Nullable
+            @Override
+            public TextView findRowTextView(@NonNull RecyclerView.ViewHolder holder, int side, int subLine) {
+                if (holder instanceof DiffAdapter.SideHolder sideHolder) {
+                    return side == DiffColumnSelection.SIDE_RIGHT ? sideHolder.newText : sideHolder.old;
+                }
+                if (holder instanceof DiffAdapter.UnifiedHolder unifiedHolder) {
+                    return subLine == 1 ? unifiedHolder.textNew : unifiedHolder.textOld;
+                }
+                return null;
+            }
+
+            @Override
+            public int detectSideAt(@NonNull RecyclerView.ViewHolder holder, float xInRecycler) {
+                if (isUnified()) return DiffColumnSelection.SIDE_UNIFIED;
+                if (holder instanceof DiffAdapter.SideHolder sideHolder) {
+                    float dividerX = sideHolder.old.getWidth() > 0
+                            ? sideHolder.itemView.getLeft() + sideHolder.old.getRight()
+                            : holder.itemView.getLeft() + holder.itemView.getWidth() * 0.5f;
+                    return xInRecycler <= dividerX
+                            ? DiffColumnSelection.SIDE_LEFT
+                            : DiffColumnSelection.SIDE_RIGHT;
+                }
+                return DiffColumnSelection.SIDE_NONE;
+            }
+
+            @Override
+            public int detectSubLineAt(@NonNull RecyclerView.ViewHolder holder, int side, float yInRecycler) {
+                if (!isUnified()) return 0;
+                if (holder instanceof DiffAdapter.UnifiedHolder unifiedHolder) {
+                    if (unifiedHolder.rowNew.getVisibility() != View.VISIBLE) return 0;
+                    if (unifiedHolder.rowOld.getVisibility() != View.VISIBLE) return 1;
+                    float splitY = unifiedHolder.itemView.getTop() + unifiedHolder.rowOld.getBottom();
+                    return yInRecycler <= splitY ? 0 : 1;
+                }
+                return 0;
+            }
+
+            @Override
+            public void refreshVisibleSelection() {
+                diffAdapter.refreshVisibleSelection(diffListView);
+            }
+
+            @Override
+            public void onCopySelected(@NonNull String text) {
+                copyTextWithNotice(text, getString(R.string.copied_to_clipboard, getString(android.R.string.copy)));
+            }
+
+            @Override
+            public void onShareSelected(@NonNull String text) {
+                Intent share = new Intent(Intent.ACTION_SEND)
+                        .setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, text);
+                startActivity(Intent.createChooser(share, getString(R.string.share)));
+            }
+        };
     }
 
     private void setIgnoreMode(IgnoreMode mode) {
@@ -1143,7 +1909,36 @@ public class CompareDexActivity extends BaseActivity {
                     openDiff(node.item);
                 }
             });
+            holder.itemView.setOnLongClickListener(v -> {
+                int position = holder.getBindingAdapterPosition();
+                if (position == RecyclerView.NO_POSITION) return false;
+                Node node = visibleNodes.get(position);
+                if (!node.dir && node.item != null) {
+                    String fullName = node.item.displayName().replace('/', '.');
+                    copyTextWithNotice(fullName, getString(R.string.full_class_name_copied));
+                    return true;
+                } else if (node.dir) {
+                    String pkgName = buildNodePackageName(node);
+                    if (!pkgName.isEmpty()) {
+                        copyTextWithNotice(pkgName, getString(R.string.copied_to_clipboard, pkgName));
+                        return true;
+                    }
+                }
+                return false;
+            });
             return holder;
+        }
+
+        @NonNull
+        private String buildNodePackageName(@NonNull Node node) {
+            StringBuilder sb = new StringBuilder();
+            for (Node cur = node; cur != null; cur = cur.parent) {
+                if (!TextUtils.isEmpty(cur.name)) {
+                    if (sb.length() > 0) sb.insert(0, '.');
+                    sb.insert(0, cur.name);
+                }
+            }
+            return sb.toString();
         }
 
         @Override
@@ -1235,16 +2030,64 @@ public class CompareDexActivity extends BaseActivity {
         @Override
         public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
             DiffLine line = diffLines.get(position);
+            int scrollX = wordWrap ? 0 : horizontalScrollX;
             if (holder instanceof SideHolder side) {
                 side.numOld.setText(line.oldNumber == 0 ? "" : String.valueOf(line.oldNumber));
                 side.numNew.setText(line.newNumber == 0 ? "" : String.valueOf(line.newNumber));
-                side.old.setText(line.oldLine);
-                side.newText.setText(line.newLine);
+                applyLineSelection(side.old, line.oldLine, position, DiffColumnSelection.SIDE_LEFT, 0);
+                applyLineSelection(side.newText, line.newLine, position, DiffColumnSelection.SIDE_RIGHT, 0);
                 side.old.setBackgroundColor(backgroundColor(line.tag, true));
                 side.newText.setBackgroundColor(backgroundColor(line.tag, false));
+
+                side.old.setHorizontallyScrolling(!wordWrap);
+                side.newText.setHorizontallyScrolling(!wordWrap);
+                if (side.old.getScrollX() != scrollX) side.old.scrollTo(scrollX, 0);
+                if (side.newText.getScrollX() != scrollX) side.newText.scrollTo(scrollX, 0);
             } else if (holder instanceof UnifiedHolder unifiedHolder) {
-                bindUnified(unifiedHolder, line);
+                bindUnified(unifiedHolder, line, position);
+                unifiedHolder.textOld.setHorizontallyScrolling(!wordWrap);
+                unifiedHolder.textNew.setHorizontallyScrolling(!wordWrap);
+                if (unifiedHolder.textOld.getScrollX() != scrollX) unifiedHolder.textOld.scrollTo(scrollX, 0);
+                if (unifiedHolder.textNew.getScrollX() != scrollX) unifiedHolder.textNew.scrollTo(scrollX, 0);
             }
+        }
+
+        void refreshVisibleSelection(@NonNull RecyclerView rv) {
+            for (int i = 0; i < rv.getChildCount(); i++) {
+                RecyclerView.ViewHolder holder = rv.getChildViewHolder(rv.getChildAt(i));
+                int position = holder.getBindingAdapterPosition();
+                if (position == RecyclerView.NO_POSITION || position >= diffLines.size()) continue;
+                DiffLine line = diffLines.get(position);
+                if (holder instanceof SideHolder side) {
+                    applyLineSelection(side.old, line.oldLine, position, DiffColumnSelection.SIDE_LEFT, 0);
+                    applyLineSelection(side.newText, line.newLine, position, DiffColumnSelection.SIDE_RIGHT, 0);
+                } else if (holder instanceof UnifiedHolder unifiedHolder) {
+                    if (unifiedHolder.rowOld.getVisibility() == View.VISIBLE) {
+                        applyLineSelection(unifiedHolder.textOld, line.oldLine, position,
+                                DiffColumnSelection.SIDE_UNIFIED, 0);
+                    }
+                    if (unifiedHolder.rowNew.getVisibility() == View.VISIBLE) {
+                        applyLineSelection(unifiedHolder.textNew, line.newLine, position,
+                                DiffColumnSelection.SIDE_UNIFIED, 1);
+                    }
+                }
+            }
+        }
+
+        private void applyLineSelection(TextView tv, String rawText, int row, int side, int subLine) {
+            String text = rawText == null ? "" : rawText;
+            int[] range = selectionOverlay == null
+                    ? null : selectionOverlay.getLineSelectionRange(row, side, subLine, text.length());
+            if (range == null || range[0] >= range[1]) {
+                if (tv.getText() instanceof Spannable || !TextUtils.equals(tv.getText(), text)) {
+                    tv.setText(text);
+                }
+                return;
+            }
+            SpannableString ss = new SpannableString(text);
+            ss.setSpan(new BackgroundColorSpan(selectionHighlightColor), range[0], range[1],
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            tv.setText(ss, TextView.BufferType.SPANNABLE);
         }
 
         private int backgroundColor(DiffRow.Tag tag, boolean oldSide) {
@@ -1264,40 +2107,40 @@ public class CompareDexActivity extends BaseActivity {
             }
         }
 
-        private void bindUnified(UnifiedHolder holder, DiffLine line) {
+        private void bindUnified(UnifiedHolder holder, DiffLine line, int position) {
             switch (line.tag) {
                 case EQUAL -> {
-                    showOld(holder, line, "", 0);
+                    showOld(holder, line, position, "", 0);
                     holder.rowNew.setVisibility(View.GONE);
                 }
                 case DELETE -> {
-                    showOld(holder, line, "-", BG_DELETED);
+                    showOld(holder, line, position, "-", BG_DELETED);
                     holder.rowNew.setVisibility(View.GONE);
                 }
                 case INSERT -> {
                     holder.rowOld.setVisibility(View.GONE);
-                    showNew(holder, line, "+", BG_INSERTED);
+                    showNew(holder, line, position, "+", BG_INSERTED);
                 }
                 default -> {
-                    showOld(holder, line, "-", BG_DELETED);
-                    showNew(holder, line, "+", BG_INSERTED);
+                    showOld(holder, line, position, "-", BG_DELETED);
+                    showNew(holder, line, position, "+", BG_INSERTED);
                 }
             }
         }
 
-        private void showOld(UnifiedHolder holder, DiffLine line, String marker, int background) {
+        private void showOld(UnifiedHolder holder, DiffLine line, int position, String marker, int background) {
             holder.rowOld.setVisibility(View.VISIBLE);
             holder.numOld.setText(line.oldNumber == 0 ? "" : String.valueOf(line.oldNumber));
             holder.markerOld.setText(marker);
-            holder.textOld.setText(line.oldLine);
+            applyLineSelection(holder.textOld, line.oldLine, position, DiffColumnSelection.SIDE_UNIFIED, 0);
             holder.rowOld.setBackgroundColor(background);
         }
 
-        private void showNew(UnifiedHolder holder, DiffLine line, String marker, int background) {
+        private void showNew(UnifiedHolder holder, DiffLine line, int position, String marker, int background) {
             holder.rowNew.setVisibility(View.VISIBLE);
             holder.numNew.setText(line.newNumber == 0 ? "" : String.valueOf(line.newNumber));
             holder.markerNew.setText(marker);
-            holder.textNew.setText(line.newLine);
+            applyLineSelection(holder.textNew, line.newLine, position, DiffColumnSelection.SIDE_UNIFIED, 1);
             holder.rowNew.setBackgroundColor(background);
         }
 
@@ -1356,68 +2199,230 @@ public class CompareDexActivity extends BaseActivity {
         if (!downloadDir.exists()) downloadDir.mkdirs();
         File outFile = new File(downloadDir, outFileName);
 
-        final ProgressManager progress =
-                new ProgressManager(this, true);
-        progress.setText(getString(R.string.exporting));
+        final String exportingLabel = getString(R.string.exporting);
+        final ProgressManager progress = new ProgressManager(this, true);
+        progress.setText(exportingLabel);
         progress.show();
 
+        final List<DexCompareEngine.ComparedClass> snapshot = new ArrayList<>(allClasses);
         AppExecutors.io().execute(() -> {
             try {
-                try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(outFile), 65536))) {
-                    zos.setLevel(1);
-                    JSONObject info = new JSONObject();
-                    List<String> paths1 = getIntent().getStringArrayListExtra(EXTRA_FILES1);
-                    List<String> paths2 = getIntent().getStringArrayListExtra(EXTRA_FILES2);
-                    info.put("file1", paths1 != null && !paths1.isEmpty() ? paths1.get(0) : names1);
-                    info.put("file2", paths2 != null && !paths2.isEmpty() ? paths2.get(0) : names2);
-                    info.put("ignoreDebugInfo", compareOptions.ignoreDebugInfo);
-                    info.put("ignoreNopInstruction", compareOptions.ignoreNopInstructions);
-                    info.put("ignoreOptimize", compareOptions.ignoreOptimizations);
-                    info.put("ignoreRegister", compareOptions.ignoreRegisterCount);
-                    info.put("type", "dex");
-                    info.put("versionCode", 24011893);
-
-                    zos.putNextEntry(new ZipEntry("info.json"));
-                    zos.write(info.toString().getBytes(StandardCharsets.UTF_8));
-                    zos.closeEntry();
-
-                    for (DexCompareEngine.ComparedClass cc : allClasses) {
-                        String inner = cc.type.startsWith("L") && cc.type.endsWith(";")
-                                ? cc.type.substring(1, cc.type.length() - 1)
-                                : cc.type;
-                        if (cc.status == DexCompareEngine.Status.CHANGED || cc.status == DexCompareEngine.Status.REMOVED) {
-                            String smaliL = mtcrZipFile != null
-                                    ? readZipEntryText(mtcrZipFile, "a/" + inner)
-                                    : engine.smaliLeft(cc.type);
-                            if (!TextUtils.isEmpty(smaliL)) {
-                                zos.putNextEntry(new ZipEntry("a/" + inner));
-                                zos.write(smaliL.getBytes(StandardCharsets.UTF_8));
-                                zos.closeEntry();
-                            }
-                        }
-                        if (cc.status == DexCompareEngine.Status.CHANGED || cc.status == DexCompareEngine.Status.ADDED) {
-                            String smaliR = mtcrZipFile != null
-                                    ? readZipEntryText(mtcrZipFile, "b/" + inner)
-                                    : engine.smaliRight(cc.type);
-                            if (!TextUtils.isEmpty(smaliR)) {
-                                zos.putNextEntry(new ZipEntry("b/" + inner));
-                                zos.write(smaliR.getBytes(StandardCharsets.UTF_8));
-                                zos.closeEntry();
-                            }
-                        }
-                    }
-                }
+                writeMtcrArchive(outFile, snapshot, () -> false, (doneCount, total) ->
+                        AppExecutors.runOnUiIfAlive(CompareDexActivity.this,
+                                () -> progress.setText(exportingLabel + " (" + doneCount + "/" + total + ")")));
                 AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
                     progress.dismiss();
                     Extensions.showMessage(CompareDexActivity.this, getString(R.string.exported_to_X, outFile.getAbsolutePath()));
                 });
             } catch (Exception e) {
+                CompareDexExportSupport.deleteQuietly(outFile);
                 AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
                     progress.dismiss();
                     new ErrorUtil(CompareDexActivity.this).showError(e);
                 });
             }
         });
+    }
+
+    /**
+     * Long-press export: begins generating the `.mtcr` file in internal cache immediately while
+     * letting the user choose destination folder and filename (remembering its own last folder).
+     */
+    private void exportMtcrWithPicker() {
+        if (allClasses.isEmpty()) {
+            Extensions.showMessage(this, R.string.nothing_to_export);
+            return;
+        }
+        String timestamp = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(new Date());
+        String defaultName = "Compare dex_" + timestamp + ".mtcr";
+        File cacheDir = new File(getCacheDir(), "compare_dex_export");
+        CompareDexExportSupport.cleanupStaleExportCache(cacheDir);
+        cacheDir.mkdirs();
+        File cacheFile = new File(cacheDir, "pending_" + timestamp + "_" + System.nanoTime() + ".mtcr");
+
+        final List<DexCompareEngine.ComparedClass> snapshot = new ArrayList<>(allClasses);
+        final CompareDexExportSupport.PendingSaveExport state =
+                new CompareDexExportSupport.PendingSaveExport(cacheFile);
+
+        AppExecutors.io().execute(() -> {
+            Throwable err = null;
+            try {
+                writeMtcrArchive(cacheFile, snapshot, state::isCancelled, null);
+            } catch (Throwable t) {
+                err = t;
+            }
+            CompareDexExportSupport.PendingSaveExport.Action action = state.onCacheGenerated(err);
+            handlePendingSaveAction(state, action);
+        });
+
+        FilePickerDialog.Properties props = new FilePickerDialog.Properties();
+        props.selection_mode = FilePickerDialog.SINGLE_MODE;
+        props.selection_type = FilePickerDialog.DIR_SELECT;
+        props.root = Environment.getExternalStorageDirectory();
+        props.preferenceKey = "compare_dex_export";
+        props.allowFileNameInput = true;
+        props.defaultFileName = defaultName;
+        props.requiredExtension = ".mtcr";
+        FilePickerDialog picker = new FilePickerDialog(this, props);
+        picker.setTitle(getString(R.string.export));
+        picker.setOnCancelListener(() -> {
+            CompareDexExportSupport.PendingSaveExport.Action action = state.onUserCancelled();
+            if (action == CompareDexExportSupport.PendingSaveExport.Action.CLEANUP_CACHE) {
+                CompareDexExportSupport.deleteQuietly(cacheFile);
+            }
+        });
+        picker.setDialogSelectionListener(files -> {
+            if (files == null || files.length == 0 || TextUtils.isEmpty(files[0])) return;
+            File target = new File(files[0]);
+            CompareDexExportSupport.PendingSaveExport.Action action = state.onTargetChosen(target);
+            if (action == CompareDexExportSupport.PendingSaveExport.Action.WAIT_FOR_CACHE) {
+                ProgressManager waitProgress = new ProgressManager(this, true);
+                waitProgress.setText(getString(R.string.preparing_file));
+                if (state.attachWaitingDismiss(waitProgress::dismiss)) {
+                    waitProgress.show();
+                }
+            } else {
+                AppExecutors.io().execute(() -> handlePendingSaveAction(state, action));
+            }
+        });
+        picker.show();
+    }
+
+    private void handlePendingSaveAction(
+            CompareDexExportSupport.PendingSaveExport state,
+            CompareDexExportSupport.PendingSaveExport.Action action) {
+        if (action == CompareDexExportSupport.PendingSaveExport.Action.NONE) return;
+        if (action == CompareDexExportSupport.PendingSaveExport.Action.CLEANUP_CACHE) {
+            CompareDexExportSupport.deleteQuietly(state.cacheFile);
+            return;
+        }
+        if (action == CompareDexExportSupport.PendingSaveExport.Action.SHOW_ERROR) {
+            CompareDexExportSupport.deleteQuietly(state.cacheFile);
+            final Throwable err = state.getError();
+            AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
+                state.dismissWaiting();
+                new ErrorUtil(CompareDexActivity.this).showError(err);
+            });
+            return;
+        }
+        if (action == CompareDexExportSupport.PendingSaveExport.Action.MOVE_TO_TARGET) {
+            File target = state.getChosenTarget();
+            try {
+                CompareDexExportSupport.moveExportFile(state.cacheFile, target);
+                AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
+                    state.dismissWaiting();
+                    Extensions.showMessage(CompareDexActivity.this, R.string.comparison_file_saved);
+                });
+            } catch (Exception e) {
+                CompareDexExportSupport.deleteQuietly(state.cacheFile);
+                AppExecutors.runOnUiIfAlive(CompareDexActivity.this, () -> {
+                    state.dismissWaiting();
+                    new ErrorUtil(CompareDexActivity.this).showError(e);
+                });
+            }
+        }
+    }
+
+    private interface CancelCheck {
+        boolean isCancelled();
+    }
+
+    private interface ExportProgress {
+        void onBatch(int doneCount, int total);
+    }
+
+    private void writeMtcrArchive(File outFile,
+                                  List<DexCompareEngine.ComparedClass> snapshot,
+                                  CancelCheck cancelCheck,
+                                  @Nullable ExportProgress onProgress) throws Exception {
+        int threads = Math.min(6, Math.max(2, Runtime.getRuntime().availableProcessors()));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(outFile), 131072))) {
+            zos.setLevel(1);
+            JSONObject info = new JSONObject();
+            List<String> paths1 = getIntent().getStringArrayListExtra(EXTRA_FILES1);
+            List<String> paths2 = getIntent().getStringArrayListExtra(EXTRA_FILES2);
+            info.put("file1", paths1 != null && !paths1.isEmpty() ? paths1.get(0) : names1);
+            info.put("file2", paths2 != null && !paths2.isEmpty() ? paths2.get(0) : names2);
+            info.put("ignoreDebugInfo", compareOptions.ignoreDebugInfo);
+            info.put("ignoreNopInstruction", compareOptions.ignoreNopInstructions);
+            info.put("ignoreOptimize", compareOptions.ignoreOptimizations);
+            info.put("ignoreRegister", compareOptions.ignoreRegisterCount);
+            info.put("type", "dex");
+            info.put("versionCode", 24011893);
+
+            zos.putNextEntry(new ZipEntry("info.json"));
+            zos.write(info.toString().getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            final int total = snapshot.size();
+            final int batchSize = 64;
+            List<Future<byte[][]>> futures = new ArrayList<>(batchSize);
+            for (int start = 0; start < total; start += batchSize) {
+                if (cancelCheck.isCancelled() || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Export cancelled");
+                }
+                int end = Math.min(total, start + batchSize);
+                futures.clear();
+                for (int i = start; i < end; i++) {
+                    final DexCompareEngine.ComparedClass cc = snapshot.get(i);
+                    futures.add(pool.submit(() -> {
+                        if (cancelCheck.isCancelled()) return new byte[][]{null, null};
+                        byte[] leftBytes = null;
+                        byte[] rightBytes = null;
+                        String inner = entryPathForClass(cc.type);
+                        if (cc.status == DexCompareEngine.Status.CHANGED || cc.status == DexCompareEngine.Status.REMOVED) {
+                            String smaliL = mtcrZipFile != null
+                                    ? readZipEntryText(mtcrZipFile, "a/" + inner)
+                                    : engine.smaliLeft(cc.type);
+                            if (smaliL != null && !smaliL.isEmpty()) {
+                                leftBytes = smaliL.getBytes(StandardCharsets.UTF_8);
+                            }
+                        }
+                        if (cc.status == DexCompareEngine.Status.CHANGED || cc.status == DexCompareEngine.Status.ADDED) {
+                            String smaliR = mtcrZipFile != null
+                                    ? readZipEntryText(mtcrZipFile, "b/" + inner)
+                                    : engine.smaliRight(cc.type);
+                            if (smaliR != null && !smaliR.isEmpty()) {
+                                rightBytes = smaliR.getBytes(StandardCharsets.UTF_8);
+                            }
+                        }
+                        return new byte[][]{leftBytes, rightBytes};
+                    }));
+                }
+                for (int i = start; i < end; i++) {
+                    if (cancelCheck.isCancelled()) {
+                        throw new IOException("Export cancelled");
+                    }
+                    DexCompareEngine.ComparedClass cc = snapshot.get(i);
+                    byte[][] pair = futures.get(i - start).get();
+                    String inner = cc.type.startsWith("L") && cc.type.endsWith(";")
+                            ? cc.type.substring(1, cc.type.length() - 1)
+                            : cc.type;
+                    if (pair[0] != null) {
+                        zos.putNextEntry(new ZipEntry("a/" + inner));
+                        zos.write(pair[0]);
+                        zos.closeEntry();
+                    }
+                    if (pair[1] != null) {
+                        zos.putNextEntry(new ZipEntry("b/" + inner));
+                        zos.write(pair[1]);
+                        zos.closeEntry();
+                    }
+                }
+                if (onProgress != null && (end == total || (end % 256) == 0)) {
+                    onProgress.onBatch(end, total);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static String entryPathForClass(String type) {
+        return type.startsWith("L") && type.endsWith(";")
+                ? type.substring(1, type.length() - 1)
+                : type;
     }
 
     private static String readZipEntryText(ZipFile zf, String entryName) {
@@ -1442,7 +2447,9 @@ public class CompareDexActivity extends BaseActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (mtcrZipFile != null) {
+        if (diffListView != null) diffListView.removeCallbacks(horizontalFlingRunnable);
+        if (horizontalScroller != null) horizontalScroller.abortAnimation();
+        if (!wasMinimizedFinish() && mtcrZipFile != null) {
             try {
                 mtcrZipFile.close();
             } catch (Exception ignored) {}

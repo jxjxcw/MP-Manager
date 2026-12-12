@@ -23,10 +23,12 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import io.github.abdurazaaqmohammed.ui.common.base.BaseActivity;
+import io.github.abdurazaaqmohammed.ui.common.theme.ThemeRegistry;
 
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.reandroid.arsc.chunk.TypeBlock;
+import com.reandroid.arsc.container.SpecTypePair;
 import com.reandroid.arsc.model.ResourceEntry;
 
 import java.util.HashMap;
@@ -36,6 +38,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import io.github.abdurazaaqmohammed.MPManager.R;
+import io.github.abdurazaaqmohammed.ui.editor.EditorLongPressHints;
 import io.github.abdurazaaqmohammed.ui.editor.EditorSettingsActivity;
 import io.github.abdurazaaqmohammed.ui.editor.UnifiedEditorFragment;
 import io.github.abdurazaaqmohammed.util.io.CopyUtil;
@@ -51,13 +54,19 @@ import io.github.abdurazaaqmohammed.util.misc.AppExecutors;
 
 public class ArscTextActivity extends BaseActivity {
 
-    private record Session(ArscData data, TypeBlock block, String title, String highlight) {}
+    private record Session(ArscData data, TypeBlock block, SpecTypePair typeInfo, String title, String highlight) {}
     private static final Map<String, Session> sessions = new HashMap<>();
 
     static Intent createIntent(Context context, ArscData data,
                                TypeBlock block, String title, String highlight) {
         String key = UUID.randomUUID().toString();
-        sessions.put(key, new Session(data, block, title, highlight));
+        sessions.put(key, new Session(data, block, null, title, highlight));
+        return new Intent(context, ArscTextActivity.class).putExtra("arscTextSession", key);
+    }
+
+    static Intent createTypeInfoIntent(Context context, ArscData data, SpecTypePair spec, String title) {
+        String key = UUID.randomUUID().toString();
+        sessions.put(key, new Session(data, null, spec, title, null));
         return new Intent(context, ArscTextActivity.class).putExtra("arscTextSession", key);
     }
 
@@ -69,6 +78,7 @@ public class ArscTextActivity extends BaseActivity {
 
     private ArscData data;
     private TypeBlock block;
+    private SpecTypePair typeInfo;
     private MaterialToolbar toolbar;
     private UnifiedEditorFragment fragment;
     private ImageButton btnUndo;
@@ -78,6 +88,9 @@ public class ArscTextActivity extends BaseActivity {
     private boolean applied;
     private boolean bufferDirty;
     private boolean loadingText;
+    private boolean applyingText;
+    private boolean textReady;
+    private int editVersion;
     private int loadToken;
     private String currentHighlight;
     private PopupWindow idPopup;
@@ -122,9 +135,10 @@ public class ArscTextActivity extends BaseActivity {
         if (session == null) { finish(); return; }
         data = session.data;
         block = session.block;
+        typeInfo = session.typeInfo;
         final String title = session.title;
         final String highlight = session.highlight;
-        if (data == null || block == null) {
+        if (data == null || (block == null && typeInfo == null)) {
             finish();
             return;
         }
@@ -177,6 +191,10 @@ public class ArscTextActivity extends BaseActivity {
             } catch (Exception ignored) {
             }
         });
+        btnFile.setOnLongClickListener(v -> {
+            MinimizedEditors.minimize(this, getMinimizeTitle());
+            return true;
+        });
         barButtons.addView(btnUndo);
         barButtons.addView(btnRedo);
         barButtons.addView(btnSave);
@@ -192,10 +210,14 @@ public class ArscTextActivity extends BaseActivity {
         fragment = UnifiedEditorFragment.newInstance(null, "ArscText", null, UnifiedEditorFragment.TYPE_TEXT);
         getSupportFragmentManager().beginTransaction().replace(R.id.arsc_text_editor_container, fragment).commit();
         getSupportFragmentManager().executePendingTransactions();
-        fragment.setFileName("resources.json");
+        fragment.setArscResourceSyntax(typeInfo == null);
+        fragment.setFileName(typeInfo != null ? "type_info.xml" : "resources.xml");
         fragment.setCallback(new UnifiedEditorFragment.EditorCallback() {
             public void onContentModified(String className) {
-                if (!loadingText) bufferDirty = true;
+                if (!loadingText && textReady) {
+                    bufferDirty = true;
+                    editVersion++;
+                }
                 updateUndoRedo();
             }
 
@@ -204,8 +226,18 @@ public class ArscTextActivity extends BaseActivity {
                 if (btnRedo != null) btnRedo.setEnabled(canRedo);
             }
 
-            public void onSaveRequested() {
-                applyText(null);
+            public void onReloadRequested() {
+                if (applyingText) return;
+                if (bufferDirty) {
+                    new MaterialAlertDialogBuilder(ArscTextActivity.this)
+                            .setTitle(R.string.unsaved_changes)
+                            .setMessage(R.string.hex_discard_unsaved)
+                            .setPositiveButton(R.string.reload_file, (d, w) -> loadBlockText())
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show();
+                    return;
+                }
+                loadBlockText();
             }
 
             public void onCloseRequested() {
@@ -229,11 +261,19 @@ public class ArscTextActivity extends BaseActivity {
                 loadingText = true;
                 try {
                     fragment.setText(parked.draftText);
+                    CodeEditor ed = fragment.getEditor();
+                    if (ed != null && parked.cursorLine >= 0 && parked.cursorCol >= 0
+                            && parked.cursorLine < ed.getLineCount()) {
+                        int col = Math.min(parked.cursorCol, ed.getText().getColumnCount(parked.cursorLine));
+                        ed.setSelection(parked.cursorLine, col);
+                    }
                 } catch (Exception ignored) {
                 }
                 loadingText = false;
+                textReady = true;
                 bufferDirty = parked.dirty;
                 applied = parked.applied;
+                editVersion = parked.editVersion;
                 ensureMenuSubscribed();
             });
         } else {
@@ -257,24 +297,41 @@ public class ArscTextActivity extends BaseActivity {
     public MinimizedEditors.ParkedState createParkedStateForMinimize() {
         String sessionKey = getIntent().getStringExtra("arscTextSession");
         String draft = null;
+        int cursorLine = -1;
+        int cursorCol = -1;
         try {
-            if (fragment != null) draft = fragment.getCode();
+            if (fragment != null) {
+                draft = fragment.getCode();
+                CodeEditor ed = fragment.getEditor();
+                if (ed != null) {
+                    cursorLine = ed.getCursor().getLeftLine();
+                    cursorCol = ed.getCursor().getLeftColumn();
+                }
+            }
         } catch (Exception ignored) {
         }
-        return new ParkedArscTextState(sessionKey, draft, bufferDirty, applied);
+        return new ParkedArscTextState(sessionKey, draft, cursorLine, cursorCol,
+                bufferDirty, applied, editVersion);
     }
 
     private static final class ParkedArscTextState implements MinimizedEditors.ParkedState {
         final String sessionKey;
         final String draftText;
+        final int cursorLine;
+        final int cursorCol;
         final boolean dirty;
         final boolean applied;
+        final int editVersion;
 
-        ParkedArscTextState(String sessionKey, String draftText, boolean dirty, boolean applied) {
+        ParkedArscTextState(String sessionKey, String draftText, int cursorLine, int cursorCol,
+                            boolean dirty, boolean applied, int editVersion) {
             this.sessionKey = sessionKey;
             this.draftText = draftText;
+            this.cursorLine = cursorLine;
+            this.cursorCol = cursorCol;
             this.dirty = dirty;
             this.applied = applied;
+            this.editVersion = editVersion;
         }
 
         @Override
@@ -284,15 +341,18 @@ public class ArscTextActivity extends BaseActivity {
     }
 
     private void loadBlockText() {
+        textReady = false;
         final TypeBlock tb = block;
+        final SpecTypePair spec = typeInfo;
         final String highlight = currentHighlight;
         final int token = ++loadToken;
         Extensions.showMessage(this, R.string.loading);
         AppExecutors.io().execute(() -> {
-            String text = ArscData.typeBlockText(tb, ArscData.TEXT_ENTRY_CAP);
+            String text = spec != null ? ArscData.typeInfoText(spec)
+                    : ArscData.typeBlockText(tb, ArscData.TEXT_ENTRY_CAP);
             int count = 0;
             try {
-                count = tb.listEntries(true).size();
+                count = spec != null ? ArscData.resourcesOf(spec).size() : tb.listEntries(true).size();
             } catch (Exception ignored) {
             }
             final String loaded = text;
@@ -305,6 +365,7 @@ public class ArscTextActivity extends BaseActivity {
                 } catch (Exception ignored) {
                 }
                 loadingText = false;
+                textReady = true;
                 bufferDirty = false;
                 ensureMenuSubscribed();
                 if (highlight != null) {
@@ -325,12 +386,16 @@ public class ArscTextActivity extends BaseActivity {
                     }
                 }
                 Extensions.showMessage(this, entryCount + " entries");
+                EditorLongPressHints.showIfNeeded(ArscTextActivity.this, "arsc_text", R.string.arsc_editor,
+                        EditorLongPressHints.minimizeHint(),
+                        EditorLongPressHints.translateHint());
             });
         });
     }
 
     private void applyText(Runnable onDone) {
-        if (data == null || block == null) {
+        if (applyingText || !textReady) return;
+        if (data == null || (block == null && typeInfo == null)) {
             if (onDone != null) onDone.run();
             return;
         }
@@ -340,16 +405,21 @@ public class ArscTextActivity extends BaseActivity {
         } catch (Exception ignored) {
         }
         final TypeBlock tb = block;
+        final SpecTypePair spec = typeInfo;
         final String content = text;
+        final int version = editVersion;
+        applyingText = true;
         Extensions.showMessage(this, "Applying…");
         AppExecutors.io().execute(() -> {
             try {
-                ArscData.TextApplyResult r = data.applyTypeBlockText(tb, content);
+                ArscData.TextApplyResult r = spec != null ? data.applyTypeInfoText(spec, content)
+                        : data.applyTypeBlockText(tb, content);
                 AppExecutors.runOnUiIfAlive(ArscTextActivity.this, () -> {
+                    applyingText = false;
                     if (r.updated + r.created > 0) {
                         applied = true;
-                        bufferDirty = false;
                     }
+                    if (r.invalid == 0 && editVersion == version) bufferDirty = false;
                     StringBuilder msg = new StringBuilder();
                     msg.append("Updated ").append(r.updated)
                             .append(", new ").append(r.created)
@@ -364,10 +434,13 @@ public class ArscTextActivity extends BaseActivity {
                         msg.append(")");
                     }
                     Extensions.showMessage(this, msg.toString());
-                    if (onDone != null) onDone.run();
+                    if (r.invalid == 0 && editVersion == version && onDone != null) onDone.run();
                 });
             } catch (Exception e) {
-                AppExecutors.runOnUiIfAlive(ArscTextActivity.this, () -> new ErrorUtil(this).showError(e));
+                AppExecutors.runOnUiIfAlive(ArscTextActivity.this, () -> {
+                    applyingText = false;
+                    new ErrorUtil(this).showError(e);
+                });
             }
         });
     }
@@ -379,6 +452,7 @@ public class ArscTextActivity extends BaseActivity {
     }
 
     private void confirmExit() {
+        if (applyingText) return;
         if (!bufferDirty) {
             finishWithResult();
             return;
@@ -419,7 +493,6 @@ public class ArscTextActivity extends BaseActivity {
         block = tb;
         currentHighlight = highlightName;
         bufferDirty = false;
-        applied = false;
         try {
             String label = ArscData.configLabel(tb);
             String pkg = "";
@@ -617,13 +690,7 @@ public class ArscTextActivity extends BaseActivity {
         int height = rows > 6 ? dp(340) : ViewGroup.LayoutParams.WRAP_CONTENT;
         PopupWindow popup = new PopupWindow(scroll, width, height, true);
         popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
-        try {
-            TypedValue tv = new TypedValue();
-            getTheme().resolveAttribute(com.google.android.material.R.attr.colorSurfaceContainer, tv, true);
-            popup.setBackgroundDrawable(new ColorDrawable(tv.data != 0 ? tv.data : 0xFFFFFFFF));
-        } catch (Exception e) {
-            popup.setBackgroundDrawable(new ColorDrawable(0xFFFFFFFF));
-        }
+        popup.setBackgroundDrawable(new ColorDrawable(ThemeRegistry.elevatedSurfaceColor(this)));
         try {
             if (LegacyUtils.aboveSdk20) popup.setElevation(dp(8));
         } catch (Exception ignored) {

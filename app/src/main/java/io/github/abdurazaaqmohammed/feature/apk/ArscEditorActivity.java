@@ -31,6 +31,8 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import io.github.abdurazaaqmohammed.ui.common.base.BaseActivity;
+import io.github.abdurazaaqmohammed.ui.common.util.PopupMenus;
+import io.github.abdurazaaqmohammed.ui.editor.EditorLongPressHints;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.preference.PreferenceManager;
@@ -73,6 +75,7 @@ public class ArscEditorActivity extends BaseActivity {
 
     private MaterialToolbar toolbar;
     private String fileName = "resources.arsc";
+    private String sourceFilePath;
     private LinearLayout filterWrap;
     private EditText filterInput;
     private RecyclerView rv;
@@ -157,6 +160,7 @@ public class ArscEditorActivity extends BaseActivity {
         String path = getIntent().getStringExtra("path");
         String apkPath = getIntent().getStringExtra("apkPath");
         String entryPath = getIntent().getStringExtra("zipEntryPath");
+        sourceFilePath = getIntent().getStringExtra("sourceFilePath");
         if (path == null) {
             finish();
             return;
@@ -196,15 +200,7 @@ public class ArscEditorActivity extends BaseActivity {
             showMainMenu();
             return true;
         });
-        toolbar.post(() -> {
-            View more = toolbar.findViewById(R.id.arsc_menu_more);
-            if (more != null) {
-                more.setOnLongClickListener(v -> {
-                    minimizeThis();
-                    return true;
-                });
-            }
-        });
+        PopupMenus.installOverflowButtonLongClick(toolbar, this::minimizeThis);
         main.addView(toolbar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         filterWrap = new LinearLayout(this);
@@ -241,6 +237,9 @@ public class ArscEditorActivity extends BaseActivity {
                     stack.clear();
                     stack.push(new Root());
                     render(true);
+                    EditorLongPressHints.showIfNeeded(ArscEditorActivity.this, "arsc_editor", R.string.arsc_editor,
+                            EditorLongPressHints.minimizeHint(),
+                            EditorLongPressHints.hint(R.string.lp_target_config_row, R.string.lp_action_config_menu));
                 });
             } catch (Exception e) {
                 AppExecutors.runOnUiIfAlive(ArscEditorActivity.this, () -> {
@@ -513,7 +512,9 @@ public class ArscEditorActivity extends BaseActivity {
         root.addView(info);
         EditText input;
         if (type == ValueType.BOOLEAN) {
-            MaterialAutoCompleteTextView boolTv = new MaterialAutoCompleteTextView(this);
+            TextInputLayout boolBox = UiFields.dropdownBox(this, "Value");
+            MaterialAutoCompleteTextView boolTv = new MaterialAutoCompleteTextView(boolBox.getContext());
+            UiFields.ensureInputPadding(boolTv);
             boolTv.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_dropdown_item_1line, new String[]{"true", "false"}));
             boolean current = false;
             try {
@@ -522,7 +523,6 @@ public class ArscEditorActivity extends BaseActivity {
             }
             boolTv.setText(Boolean.toString(current), false);
             boolTv.setInputType(InputType.TYPE_NULL);
-            TextInputLayout boolBox = UiFields.box(this, "Value");
             boolBox.addView(boolTv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             root.addView(boolBox);
             input = boolTv;
@@ -750,7 +750,7 @@ public class ArscEditorActivity extends BaseActivity {
                 data.save();
                 AppExecutors.runOnUiIfAlive(ArscEditorActivity.this, () -> {
                     dirty = false;
-                    if (data.apkFile != null) savedThisSession = true;
+                    savedThisSession = true;
                     toolbar.setSubtitle(fileName);
                     render(false);
                     Extensions.showMessage(this, getString(R.string.arsc_saved));
@@ -763,10 +763,30 @@ public class ArscEditorActivity extends BaseActivity {
     }
 
     void finishWithApkResult() {
-        if (data != null && data.apkFile != null && savedThisSession && data.arscFile != null) {
-            Intent result = new Intent();
-            result.setData(Uri.fromFile(data.arscFile));
-            setEditorResult(757, result);
+        if (data != null && savedThisSession && data.arscFile != null) {
+            if (data.apkFile != null) {
+                Intent result = new Intent();
+                result.setData(Uri.fromFile(data.arscFile));
+                result.putExtra("zipFilePath", data.apkFile.getAbsolutePath());
+                if (data.zipEntryPath != null) result.putExtra("zipEntryPath", data.zipEntryPath);
+                setEditorResult(757, result);
+                finish();
+                return;
+            }
+            if (sourceFilePath != null) {
+                // Standalone file opened from the browser: edits live in the
+                // staged copy, so write it back over the original on exit.
+                // On failure stay open so the user can retry exiting.
+                AppExecutors.io().execute(() -> {
+                    try {
+                        ArscWriteBack.writeBack(this, data.arscFile, sourceFilePath);
+                        AppExecutors.runOnUiIfAlive(this, this::finish);
+                    } catch (Exception e) {
+                        AppExecutors.runOnUiIfAlive(this, () -> new ErrorUtil(this).showError(e));
+                    }
+                });
+                return;
+            }
         }
         finish();
     }
@@ -809,7 +829,7 @@ public class ArscEditorActivity extends BaseActivity {
                 .setTitle(getString(R.string.unsaved_changes))
                 .setMessage(getString(R.string.save_before_exit))
                 .setPositiveButton(getString(R.string.save), (d, w) -> saveNow(this::finishWithApkResult))
-                .setNegativeButton(getString(R.string.discard), (d, w) -> finish())
+                .setNegativeButton(getString(R.string.discard), (d, w) -> finishWithApkResult())
                 .setNeutralButton(R.string.minimize, (d, w) -> minimizeThis())
                 .show();
     }
@@ -957,6 +977,18 @@ public class ArscEditorActivity extends BaseActivity {
                 holder.name.setText(row.line1 == null ? "" : row.line1);
             }
             holder.itemView.setOnClickListener(v -> onRowClick(row));
+            if (current() instanceof Configs && row.tag instanceof TypeBlock tb) {
+                holder.itemView.setOnLongClickListener(v -> {
+                    ArscConfigUi.showSimpleConfigMenu(ArscEditorActivity.this, data, tb, v, () -> {
+                        markDirty();
+                        render(false);
+                    });
+                    return true;
+                });
+            } else {
+                holder.itemView.setOnLongClickListener(null);
+                holder.itemView.setLongClickable(false);
+            }
         }
 
         @Override

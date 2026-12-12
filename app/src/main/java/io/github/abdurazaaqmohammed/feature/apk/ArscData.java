@@ -1,5 +1,6 @@
 package io.github.abdurazaaqmohammed.feature.apk;
 
+import com.reandroid.arsc.array.TypeBlockArray;
 import com.reandroid.arsc.chunk.PackageBlock;
 import com.reandroid.arsc.chunk.TableBlock;
 import com.reandroid.arsc.chunk.TypeBlock;
@@ -8,14 +9,16 @@ import com.reandroid.arsc.item.TableString;
 import com.reandroid.arsc.model.ResourceEntry;
 import com.reandroid.arsc.pool.TableStringPool;
 import com.reandroid.arsc.value.Entry;
+import com.reandroid.arsc.value.ResConfig;
 import com.reandroid.arsc.value.ResValue;
 import com.reandroid.arsc.value.ValueType;
 import com.reandroid.graphics.AndroidColor;
+import com.reandroid.json.JSONObject;
 
-import org.json.JSONObject;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -23,8 +26,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -35,6 +40,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.ParserConfigurationException;
 
 public class ArscData {
 
@@ -170,11 +177,253 @@ public class ArscData {
         return out;
     }
 
-    public int deleteTypeBlock(TypeBlock tb) {
+    public enum ConfigOpStatus {
+        OK,
+        INVALID_INPUT,
+        SAME_CONFIG,
+        EXISTS,
+        FAILED
+    }
+
+    public static final class ConfigOpResult {
+        public final ConfigOpStatus status;
+        public final String targetLabel;
+        public final String errorDetail;
+        public final int entryCount;
+        public final TypeBlock affectedBlock;
+
+        public ConfigOpResult(ConfigOpStatus status, String targetLabel, String errorDetail,
+                              int entryCount, TypeBlock affectedBlock) {
+            this.status = status;
+            this.targetLabel = targetLabel;
+            this.errorDetail = errorDetail;
+            this.entryCount = entryCount;
+            this.affectedBlock = affectedBlock;
+        }
+
+        public static ConfigOpResult ok(String targetLabel, int entryCount, TypeBlock block) {
+            return new ConfigOpResult(ConfigOpStatus.OK, targetLabel, null, entryCount, block);
+        }
+
+        public static ConfigOpResult of(ConfigOpStatus status, String targetLabel, String errorDetail) {
+            return new ConfigOpResult(status, targetLabel, errorDetail, 0, null);
+        }
+    }
+
+    public static String normalizeConfigQualifiers(String typeName, String rawInput) {
+        return ArscConfigNames.normalizeQualifiers(typeName, rawInput);
+    }
+
+    /**
+     * Parses and validates ARSC qualifiers against {@link ResConfig}.
+     * Unknown tokens are appended to {@code errorsOut} when provided.
+     */
+    public static ResConfig parseConfigQualifiers(String typeName, String rawInput, List<String> errorsOut) {
+        String normalized = ArscConfigNames.normalizeQualifiers(typeName, rawInput);
+        if (normalized == null) {
+            if (errorsOut != null) errorsOut.add(rawInput == null ? "" : rawInput.trim());
+            return null;
+        }
+        if (normalized.isEmpty()) {
+            return new ResConfig();
+        }
+        String arg = normalized.substring(1);
+        ResConfig cfg = new ResConfig();
+        String[] errors = cfg.parseQualifiers(arg);
+        if (errors != null && errors.length > 0) {
+            if (errorsOut != null) {
+                for (String err : errors) {
+                    if (err != null && !err.isEmpty()) errorsOut.add(err);
+                }
+            }
+            return null;
+        }
+        if (cfg.isDefault()) {
+            if (errorsOut != null) errorsOut.add(arg);
+            return null;
+        }
+        return cfg;
+    }
+
+    private static int countNonNullEntries(TypeBlock tb) {
+        if (tb == null) return 0;
         int count = 0;
+        try {
+            for (Entry e : tb.listEntries(true)) {
+                if (e != null && !e.isNull()) count++;
+            }
+        } catch (Exception ignored) {
+        }
+        return count;
+    }
+
+    private static String formatConfigLabel(String typeName, ResConfig cfg) {
+        String q = cfg == null ? "" : cfg.getQualifiers();
+        return ArscConfigNames.formatDisplayLabel(typeName, q);
+    }
+
+    private static String joinErrors(List<String> errors) {
+        return ArscConfigNames.joinErrors(errors);
+    }
+
+    /** Copies a configuration block's entries to {@code rawTarget} within the same resource type. */
+    public ConfigOpResult copyTypeBlock(TypeBlock src, String rawTarget, boolean allowMerge) {
+        if (src == null) return ConfigOpResult.of(ConfigOpStatus.FAILED, "", null);
+        SpecTypePair spec = src.getParentSpecTypePair();
+        if (spec == null) return ConfigOpResult.of(ConfigOpStatus.FAILED, "", null);
+
+        List<String> errors = new ArrayList<>();
+        ResConfig targetConfig = parseConfigQualifiers(src.getTypeName(), rawTarget, errors);
+        if (targetConfig == null) {
+            return ConfigOpResult.of(ConfigOpStatus.INVALID_INPUT, "", joinErrors(errors));
+        }
+        if (targetConfig.equals(src.getResConfig())) {
+            return ConfigOpResult.of(ConfigOpStatus.SAME_CONFIG, configLabel(src), null);
+        }
+
+        String targetLabel = formatConfigLabel(src.getTypeName(), targetConfig);
+        TypeBlock existing = spec.getTypeBlock(targetConfig);
+        boolean existedNonEmpty = existing != null && !existing.isEmpty();
+        if (existedNonEmpty && !allowMerge) {
+            return ConfigOpResult.of(ConfigOpStatus.EXISTS, targetLabel, null);
+        }
+
+        JSONObject prevExistingJson = existedNonEmpty ? existing.toJson() : null;
+        boolean hadEmptyExisting = existing != null && existing.isEmpty();
+        int copied = countNonNullEntries(src);
+        try {
+            TypeBlock dst = spec.getOrCreateTypeBlock(targetConfig);
+            if (dst == null) return ConfigOpResult.of(ConfigOpStatus.FAILED, targetLabel, null);
+            if (src.getTypeName() != null) dst.setTypeName(src.getTypeName());
+            if (dst.isEmpty()) {
+                dst.getHeaderBlock().setOffsetType(src.getHeaderBlock().getOffsetType());
+            }
+            dst.merge(src);
+            if (src.getEntryArray().size() > dst.getEntryArray().size()) {
+                dst.ensureEntriesCount(src.getEntryArray().size());
+            }
+            spec.sortTypes();
+
+            String srcLabel = configLabel(src);
+            String finalLabel = configLabel(dst);
+            pushHistory("Copy config " + srcLabel + " -> " + finalLabel, () -> {
+                try {
+                    if (prevExistingJson != null) {
+                        dst.fromJson(prevExistingJson);
+                    } else if (!hadEmptyExisting && spec.getTypeBlockArray() != null) {
+                        spec.getTypeBlockArray().remove(dst);
+                    }
+                    spec.sortTypes();
+                } catch (Exception ignored) {
+                }
+            });
+            return ConfigOpResult.ok(finalLabel, copied, dst);
+        } catch (Exception e) {
+            return ConfigOpResult.of(ConfigOpStatus.FAILED, targetLabel, e.getMessage());
+        }
+    }
+
+    /** Renames a configuration block's qualifiers, optionally merging if the target already exists. */
+    public ConfigOpResult renameTypeBlock(TypeBlock tb, String rawTarget, boolean allowMerge) {
+        if (tb == null) return ConfigOpResult.of(ConfigOpStatus.FAILED, "", null);
+        SpecTypePair spec = tb.getParentSpecTypePair();
+        TypeBlockArray tba = spec != null ? spec.getTypeBlockArray() : null;
+        if (spec == null || tba == null) return ConfigOpResult.of(ConfigOpStatus.FAILED, "", null);
+
+        List<String> errors = new ArrayList<>();
+        ResConfig targetConfig = parseConfigQualifiers(tb.getTypeName(), rawTarget, errors);
+        if (targetConfig == null) {
+            return ConfigOpResult.of(ConfigOpStatus.INVALID_INPUT, "", joinErrors(errors));
+        }
+
+        ResConfig oldConfig = new ResConfig();
+        oldConfig.copyFrom(tb.getResConfig());
+        if (targetConfig.equals(oldConfig)) {
+            return ConfigOpResult.of(ConfigOpStatus.SAME_CONFIG, configLabel(tb), null);
+        }
+
+        String oldLabel = configLabel(tb);
+        String targetLabel = formatConfigLabel(tb.getTypeName(), targetConfig);
+        TypeBlock existing = spec.getTypeBlock(targetConfig);
+        int entryCount = countNonNullEntries(tb);
+
+        if (existing != null && existing != tb) {
+            if (!existing.isEmpty() && !allowMerge) {
+                return ConfigOpResult.of(ConfigOpStatus.EXISTS, targetLabel, null);
+            }
+            try {
+                if (!existing.isEmpty()) {
+                    JSONObject prevExistingJson = existing.toJson();
+                    existing.merge(tb);
+                    tba.remove(tb);
+                    tba.onChanged();
+                    spec.sortTypes();
+                    String finalLabel = configLabel(existing);
+                    pushHistory("Merge config " + oldLabel + " -> " + finalLabel, () -> {
+                        try {
+                            existing.fromJson(prevExistingJson);
+                            if (!tba.contains(tb)) tba.add(tb);
+                            tba.onChanged();
+                            spec.sortTypes();
+                        } catch (Exception ignored) {
+                        }
+                    });
+                    return ConfigOpResult.ok(finalLabel, entryCount, existing);
+                }
+                tba.remove(existing);
+            } catch (Exception e) {
+                return ConfigOpResult.of(ConfigOpStatus.FAILED, targetLabel, e.getMessage());
+            }
+        }
+
+        try {
+            tb.getResConfig().copyFrom(targetConfig);
+            tba.onChanged();
+            spec.sortTypes();
+            String finalLabel = configLabel(tb);
+            pushHistory("Rename config " + oldLabel + " -> " + finalLabel, () -> {
+                try {
+                    tb.getResConfig().copyFrom(oldConfig);
+                    tba.onChanged();
+                    spec.sortTypes();
+                } catch (Exception ignored) {
+                }
+            });
+            return ConfigOpResult.ok(finalLabel, entryCount, tb);
+        } catch (Exception e) {
+            tb.getResConfig().copyFrom(oldConfig);
+            tba.onChanged();
+            return ConfigOpResult.of(ConfigOpStatus.FAILED, targetLabel, e.getMessage());
+        }
+    }
+
+    /** Removes a configuration block from its type container with undo support. */
+    public ConfigOpResult removeTypeBlock(TypeBlock tb) {
+        if (tb == null) return ConfigOpResult.of(ConfigOpStatus.FAILED, "", null);
+        SpecTypePair spec = tb.getParentSpecTypePair();
+        TypeBlockArray tba = spec != null ? spec.getTypeBlockArray() : null;
+        int count = countNonNullEntries(tb);
+        String label = configLabel(tb);
+        if (spec != null && tba != null && tba.remove(tb)) {
+            tba.onChanged();
+            spec.sortTypes();
+            pushHistory("Delete config " + label + " (" + count + ")", () -> {
+                try {
+                    if (!tba.contains(tb)) {
+                        tba.add(tb);
+                        tba.onChanged();
+                        spec.sortTypes();
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            return ConfigOpResult.ok(label, count, tb);
+        }
+
         List<Entry> removed = new ArrayList<>();
         List<ValueType> types = new ArrayList<>();
         List<Integer> datas = new ArrayList<>();
+        int nulled = 0;
         try {
             for (Entry e : tb.listEntries(true)) {
                 if (e == null || e.isNull()) continue;
@@ -191,18 +440,17 @@ public class ArscData {
                 datas.add(d);
                 try {
                     e.setNull(true);
-                    count++;
+                    nulled++;
                 } catch (Exception ignored) {
                 }
             }
         } catch (Exception ignored) {
         }
-        if (count > 0) {
+        if (nulled > 0) {
             final List<Entry> fRemoved = new ArrayList<>(removed);
             final List<ValueType> fTypes = new ArrayList<>(types);
             final List<Integer> fDatas = new ArrayList<>(datas);
-            String label = configLabel(tb);
-            pushHistory("Delete config " + label + " (" + count + ")", () -> {
+            pushHistory("Delete config " + label + " (" + nulled + ")", () -> {
                 for (int i = 0; i < fRemoved.size(); i++) {
                     try {
                         if (fTypes.get(i) != null) {
@@ -212,8 +460,14 @@ public class ArscData {
                     }
                 }
             });
+            return ConfigOpResult.ok(label, nulled, tb);
         }
-        return count;
+        return ConfigOpResult.of(ConfigOpStatus.FAILED, label, null);
+    }
+
+    public int deleteTypeBlock(TypeBlock tb) {
+        ConfigOpResult res = removeTypeBlock(tb);
+        return res.status == ConfigOpStatus.OK ? res.entryCount : 0;
     }
 
     public static String hex(int id) {
@@ -632,10 +886,14 @@ public class ArscData {
         List<SearchHit> out = new ArrayList<>();
         if (query == null) query = "";
         String q = query.trim();
-        String type = searchType == null ? "xml" : searchType;
+        String[] types = (SEARCH_TYPES != null && SEARCH_TYPES.length >= 5)
+                ? SEARCH_TYPES : new String[]{"XML", "resource_id", "string", "integer", "color"};
+        String type = searchType == null ? types[0] : searchType;
         String path = pathFilter == null ? "" : pathFilter.trim();
+        boolean isXmlType = types[0].equalsIgnoreCase(type);
+        boolean isStringType = type.equals(types[2]) || "string".equalsIgnoreCase(type);
         Pattern pattern = null;
-        if (regex && !q.isEmpty() && (type.equals("xml") || type.equals("string"))) {
+        if (regex && !q.isEmpty() && (isXmlType || isStringType)) {
             try {
                 pattern = matchCase ? Pattern.compile(q) : Pattern.compile(q, Pattern.CASE_INSENSITIVE);
             } catch (Exception e) {
@@ -643,7 +901,7 @@ public class ArscData {
             }
         }
         try {
-            if (type.equals(SEARCH_TYPES[1])) { // resource id
+            if (type.equals(types[1])) { // resource id
                 ResourceEntry found = null;
                 String t = q.startsWith("@") ? q.substring(1) : q;
                 if (t.matches("(?i)(0x)?[0-9a-f]+")) {
@@ -693,7 +951,7 @@ public class ArscData {
                     continue;
                 }
                 if (re == null || !matchPath(re, path, searchSubfolders)) continue;
-                if (type.equals("XML")) {
+                if (isXmlType) {
                     if (q.isEmpty() || matchText(re.getName(), q, matchCase, pattern)) {
                         SearchHit hit = new SearchHit();
                         hit.entry = re;
@@ -701,7 +959,7 @@ public class ArscData {
                         hit.detail = re.getHexId();
                         out.add(hit);
                     }
-                } else if (type.equals(SEARCH_TYPES[2])) { // string
+                } else if (isStringType) { // string
                     for (Entry e : re) {
                         if (e == null || e.isNull()) continue;
                         ValueType vt = null;
@@ -725,7 +983,7 @@ public class ArscData {
                             break;
                         }
                     }
-                } else if (type.equals(SEARCH_TYPES[3])) { //int
+                } else if (type.equals(types[3])) { //int
                     int want;
                     try {
                         want = parseNumber(q);
@@ -755,7 +1013,7 @@ public class ArscData {
                             break;
                         }
                     }
-                } else if (type.equals(SEARCH_TYPES[4])) { //color
+                } else if (type.equals(types[4])) { //color
                     int want;
                     try {
                         want = parseColor(q);
@@ -1226,7 +1484,7 @@ public class ArscData {
     public static final int TEXT_ENTRY_CAP = 5000;
 
     public static String typeBlockText(TypeBlock tb, int cap) {
-        JSONObject obj = new JSONObject();
+        StringBuilder text = new StringBuilder();
         try {
             List<Entry> entries = tb.listEntries(true);
             int n = 0;
@@ -1239,12 +1497,12 @@ public class ArscData {
                     continue;
                 }
                 if (name == null) continue;
-                obj.put(name, entryValue(e));
+                text.append(ArscResourceText.serializeLine(name, entryValue(e))).append('\n');
                 if (++n >= cap) break;
             }
-            return obj.toString(2);
+            return text.toString();
         } catch (Exception ex) {
-            return "{}";
+            return "";
         }
     }
 
@@ -1256,15 +1514,98 @@ public class ArscData {
         public final List<String> badNames = new ArrayList<>();
     }
 
+    public static String typeInfoText(SpecTypePair spec) {
+        StringBuilder text = new StringBuilder("<?xml version='1.0' encoding='utf-8' ?>\n");
+        text.append(String.format(Locale.US, "<type id=\"0x%02x\">\n", spec.getId()));
+        List<ResourceEntry> entries = resourcesOf(spec);
+        Collections.sort(entries, (a, b) -> Integer.compare(a.getResourceId(), b.getResourceId()));
+        for (ResourceEntry entry : entries) {
+            String name = escapeXml(entry.getName()).replace("\"", "&quot;")
+                    .replace("\t", "&#9;").replace("\n", "&#10;").replace("\r", "&#13;");
+            text.append(String.format(Locale.US, "  <entry id=\"0x%08x\" name=\"%s\" />\n",
+                    entry.getResourceId(), name));
+        }
+        return text.append("</type>\n").toString();
+    }
+
+    /** Rename by resource ID so every configuration keeps its value and identity. */
+    public TextApplyResult applyTypeInfoText(SpecTypePair spec, String text) throws Exception {
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setExpandEntityReferences(false);
+        for (String feature : new String[]{"http://apache.org/xml/features/disallow-doctype-decl",
+                "http://xml.org/sax/features/external-general-entities",
+                "http://xml.org/sax/features/external-parameter-entities"}) {
+            try {
+                factory.setFeature(feature, feature.contains("disallow-doctype"));
+            } catch (ParserConfigurationException ignored) {
+                // Older Android parsers expose fewer features; reject doctypes below too.
+            }
+        }
+        DocumentBuilder builder = factory.newDocumentBuilder();
+        builder.setEntityResolver((publicId, systemId) -> { throw new IOException("External entities are not supported."); });
+        Document document = builder.parse(new InputSource(new StringReader(text)));
+        if (document.getDoctype() != null) throw new IOException("Doctypes are not supported.");
+        Element root = document.getDocumentElement();
+        if (!"type".equals(root.getTagName()) || parseTypeInfoId(root.getAttribute("id")) != spec.getId()) {
+            throw new IOException("Keep the original type ID; type-info edits rename entries only.");
+        }
+        Map<Integer, ResourceEntry> entries = new LinkedHashMap<>();
+        for (ResourceEntry entry : resourcesOf(spec)) entries.put(entry.getResourceId(), entry);
+        Map<Integer, String> names = new LinkedHashMap<>();
+        NodeList children = root.getChildNodes();
+        // Validate the entire document before mutating the live table.
+        for (int i = 0; i < children.getLength(); i++) {
+            if (!(children.item(i) instanceof Element element)) continue;
+            if (!"entry".equals(element.getTagName()) || element.getElementsByTagName("*").getLength() != 0) {
+                throw new IOException("Expected an entry with its original ID and a name.");
+            }
+            int id = parseTypeInfoId(element.getAttribute("id"));
+            String name = element.getAttribute("name");
+            if (!entries.containsKey(id) || names.containsKey(id) || name.isEmpty()) {
+                throw new IOException("Each entry needs its original, unique ID and a non-empty name.");
+            }
+            names.put(id, name);
+        }
+        if (names.size() != entries.size()) {
+            throw new IOException("Keep all entries and their IDs; type-info edits rename entries only.");
+        }
+        TextApplyResult result = new TextApplyResult();
+        Map<ResourceEntry, String> previousNames = new LinkedHashMap<>();
+        for (Map.Entry<Integer, String> edit : names.entrySet()) {
+            ResourceEntry entry = entries.get(edit.getKey());
+            if (!edit.getValue().equals(entry.getName())) previousNames.put(entry, entry.getName());
+        }
+        try {
+            for (ResourceEntry entry : previousNames.keySet()) {
+                entry.setName(names.get(entry.getResourceId()));
+                result.updated++;
+            }
+        } catch (Exception e) {
+            for (Map.Entry<ResourceEntry, String> previous : previousNames.entrySet()) {
+                previous.getKey().setName(previous.getValue());
+            }
+            throw e;
+        }
+        if (result.updated > 0) pushHistory("Type-info edit (" + result.updated + ")", () -> {
+            for (Map.Entry<ResourceEntry, String> previous : previousNames.entrySet()) {
+                previous.getKey().setName(previous.getValue());
+            }
+        });
+        return result;
+    }
+
+    private static int parseTypeInfoId(String text) throws IOException {
+        if (!text.matches("0[xX][0-9a-fA-F]{1,8}")) throw new IOException("Invalid resource ID: " + text);
+        return (int) Long.parseLong(text.substring(2), 16);
+    }
+
     public TextApplyResult applyTypeBlockText(TypeBlock tb, String text) throws Exception {
-        JSONObject obj = new JSONObject(text);
+        List<ArscResourceText.Entry> parsed = ArscResourceText.parse(text);
         TextApplyResult r = new TextApplyResult();
-        Iterator<String> keys = obj.keys();
-        while (keys.hasNext()) {
-            String name = keys.next();
+        for (ArscResourceText.Entry item : parsed) {
+            String name = item.name;
             if (name == null || name.isEmpty()) continue;
-            Object v = obj.opt(name);
-            String vs = (v == null || v == JSONObject.NULL) ? "" : v.toString();
+            String vs = item.value == null ? "" : item.value;
             Entry en = null;
             boolean isNew = false;
             try {
@@ -1289,6 +1630,18 @@ public class ArscData {
                     continue;
                 }
             } catch (Exception ignored) {
+            }
+            if (!isNew && vs.equals(entryValue(en))) {
+                // Untouched entry: the displayed form of some types (dimensions,
+                // references, ...) cannot always be re-encoded by parseNumber.
+                // Leave the raw value/value type alone and do not mark it dirty.
+                continue;
+            }
+            if (isNew) {
+                try {
+                    if (en.getValueType() == null) en.setValueAsString("");
+                } catch (Exception ignored) {
+                }
             }
             if (setEntryValue(en, vs)) {
                 if (isNew) r.created++;

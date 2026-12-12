@@ -6,6 +6,7 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -25,6 +26,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import io.github.abdurazaaqmohammed.ui.main.MainActivity;
@@ -36,7 +38,12 @@ import io.github.codehasan.colorpicker.extensions.Extensions;
 
 /** A single connection editor. Switching protocol never loses the other tab's input. */
 final class NetworkConnectionsDialog implements AutoCloseable {
-    private static final String[] PROTOCOLS = {"ftp", "webdav", "smb"};
+    /** FTP stays first because it is its own subsystem; the rest follow registration order. */
+    private static final String FTP = "ftp";
+    private final List<String> protocols = new ArrayList<>();
+    /** Values of NetworkProfile.authentication; keep in sync with the backend contract. */
+    private static final String AUTH_PASSWORD = "password";
+    private static final String AUTH_PRIVATE_KEY = "private_key";
     private final MainActivity activity;
     private final NetworkController controller;
     private final AlertDialog dialog;
@@ -54,13 +61,17 @@ final class NetworkConnectionsDialog implements AutoCloseable {
         this.controller = controller;
         View root = LayoutInflater.from(activity).inflate(R.layout.dialog_network_connections, null);
         tabs = root.findViewById(R.id.networkTabs);
+        // Four tabs are wider than three: auto fills the row where they fit and scrolls where they
+        // do not, instead of squeezing or clipping labels on narrow screens.
+        tabs.setTabMode(TabLayout.MODE_AUTO);
         scroll = root.findViewById(R.id.networkScroll);
         // Bound the custom view on small/landscape screens; the form scrolls above the keyboard.
         scroll.getLayoutParams().height = Math.min(dp(440), activity.getResources().getDisplayMetrics().heightPixels * 3 / 5);
         LinearLayout container = root.findViewById(R.id.networkForms);
-        for (int i = 0; i < PROTOCOLS.length; i++) {
-            String p = PROTOCOLS[i];
-            tabs.addTab(tabs.newTab().setText(new int[]{R.string.network_ftp_tab, R.string.webdav_client, R.string.network_smb_tab}[i]), false);
+        protocols.add(FTP);
+        protocols.addAll(NetworkProtocolRegistry.ids());
+        for (String p : protocols) {
+            tabs.addTab(tabs.newTab().setText(tabLabelRes(p)), false);
             Form form = new Form(p);
             forms.put(p, form);
             container.addView(form.view);
@@ -91,7 +102,7 @@ final class NetworkConnectionsDialog implements AutoCloseable {
                 dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         });
         tabs.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
-            @Override public void onTabSelected(TabLayout.Tab tab) { select(PROTOCOLS[tab.getPosition()]); }
+            @Override public void onTabSelected(TabLayout.Tab tab) { select(protocols.get(tab.getPosition())); }
             @Override public void onTabUnselected(TabLayout.Tab tab) {}
             @Override public void onTabReselected(TabLayout.Tab tab) {}
         });
@@ -102,11 +113,11 @@ final class NetworkConnectionsDialog implements AutoCloseable {
     void show(String protocol) {
         boolean first = !dialog.isShowing();
         if (first) dialog.show();
-        int index = List.of(PROTOCOLS).indexOf(protocol);
+        int index = protocols.indexOf(protocol);
         if (index < 0) index = 0;
         int previous = tabs.getSelectedTabPosition();
         tabs.selectTab(tabs.getTabAt(index));
-        if (previous == index) select(PROTOCOLS[index]);
+        if (previous == index) select(protocols.get(index));
         if (first) reloadSaved();
     }
 
@@ -135,7 +146,7 @@ final class NetworkConnectionsDialog implements AutoCloseable {
         }
         controller.loadSaved(profiles -> {
             if (!isShowing()) return;
-            for (String p : new String[]{"webdav", "smb"}) {
+            for (String p : NetworkProtocolRegistry.ids()) {
                 Form form = forms.get(p);
                 form.profiles = new ArrayList<>();
                 for (NetworkProfile profile : profiles) if (p.equals(profile.protocol)) form.profiles.add(profile);
@@ -178,17 +189,83 @@ final class NetworkConnectionsDialog implements AutoCloseable {
                 activity.getFtp().connect(profile, pane1);
             } else Extensions.showMessage(activity, R.string.network_connection_saved);
         } else {
+            boolean keyAuth = protocol.equals("sftp") && form.keyAuth();
+            if (protocol.equals("sftp")) {
+                if (form.username.getText().toString().trim().isEmpty()) {
+                    form.username.setError(activity.getString(R.string.network_sftp_username_required));
+                    form.username.requestFocus(); return;
+                }
+                if (keyAuth) {
+                    if (form.privateKeyContents == null || form.privateKeyContents.isEmpty()) {
+                        form.keyName.setError(activity.getString(R.string.network_sftp_key_required));
+                        form.keyName.requestFocus(); return;
+                    }
+                } else if (form.password.getText().toString().isEmpty()) {
+                    form.password.setError(activity.getString(R.string.network_sftp_password_required));
+                    form.password.requestFocus(); return;
+                }
+            }
+            // A pin belongs to one server and account: never carry it to a different endpoint,
+            // unless the user typed a new one on purpose.
+            String hostKey = form.hostKey == null ? "" : form.hostKey.getText().toString().trim();
+            if (form.hostKey != null && !hostKey.isEmpty()) {
+                try { NetworkProfile.fingerprintOf(hostKey); }
+                catch (IllegalArgumentException e) {
+                    form.hostKey.setError(activity.getString(R.string.network_sftp_key_invalid));
+                    form.hostKey.requestFocus(); return;
+                }
+            }
+            if (form.hostKey != null && !form.pinTouched && form.pinEndpoint != null
+                    && !form.pinEndpoint.equals(form.endpoint())) {
+                // The endpoint moved: drop the old server's key from the field too, so what is
+                // saved matches what will actually be verified.
+                hostKey = "";
+                form.loading = true; form.hostKey.setText(""); form.loading = false;
+            }
+            // Clearing the field is how a saved key is deliberately forgotten.
+            boolean pinDropped = form.hostKey != null && !form.loadedPin.isEmpty() && hostKey.isEmpty();
             NetworkProfile profile = new NetworkProfile();
             profile.protocol = protocol;
             profile.name = form.name.getText().toString().trim();
             profile.address = form.address.getText().toString().trim();
             profile.username = form.username.getText().toString();
-            profile.password = form.password.getText().toString();
+            profile.password = keyAuth ? "" : form.password.getText().toString();
+            profile.authentication = keyAuth ? AUTH_PRIVATE_KEY : AUTH_PASSWORD;
+            if (protocol.equals("sftp")) {
+                profile.privateKey = keyAuth ? form.privateKeyContents : "";
+                profile.privateKeyPassphrase = keyAuth ? form.passphrase.getText().toString() : "";
+                profile.privateKeyName = keyAuth ? form.privateKeyName : "";
+            }
             profile.domain = form.domain == null ? "" : form.domain.getText().toString().trim();
+            profile.hostKeyFingerprint = hostKey;
             profile.previousName = form.savedName;
             try { profile.validate(); }
-            catch (IllegalArgumentException e) { form.address.setError(e.getMessage()); return; }
+            catch (IllegalArgumentException e) {
+                // Point at the field the rule is about instead of always the address.
+                String message = e.getMessage() == null ? "" : e.getMessage();
+                if (protocol.equals("sftp") && message.contains("username")) {
+                    form.username.setError(message); form.username.requestFocus();
+                } else if (protocol.equals("sftp") && message.contains("password")) {
+                    form.password.setError(message); form.password.requestFocus();
+                } else if (message.contains("fingerprint") || message.contains("host key")) {
+                    if (form.hostKey != null) form.hostKey.setError(message);
+                } else if (protocol.equals("sftp") && message.contains("key")) {
+                    if (form.keyName != null) form.keyName.setError(message);
+                } else form.address.setError(message);
+                return;
+            }
+            boolean pinReset = form.hostKey != null && form.savedName != null && !form.loadedPin.isEmpty()
+                    && !form.loadedPin.equals(hostKey);
             if (connect) {
+                // A saved profile still holds its old key, so a changed key can only take
+                // effect by saving first: the connection would otherwise be refused.
+                if (pinReset) {
+                    form.hostKey.requestFocus();
+                    Extensions.showMessage(activity, hostKey.isEmpty()
+                            ? R.string.network_sftp_key_cleared : R.string.network_sftp_key_save_first);
+                    return;
+                }
+                if (form.hostKey != null) form.pinEndpoint = hostKey.isEmpty() ? null : form.endpoint();
                 boolean pane1 = activity.lastPaneSelected == 1;
                 dialog.dismiss();
                 controller.connect(profile, remember, pin, pane1);
@@ -196,7 +273,8 @@ final class NetworkConnectionsDialog implements AutoCloseable {
                 if (!isShowing()) return;
                 form.load(profile, true);
                 reloadSaved();
-                Extensions.showMessage(activity, R.string.network_connection_saved);
+                Extensions.showMessage(activity, pinDropped
+                        ? R.string.network_sftp_key_cleared_saved : R.string.network_connection_saved);
             });
         }
     }
@@ -244,6 +322,26 @@ final class NetworkConnectionsDialog implements AutoCloseable {
     @Override public void close() { stopDiscovery(); dialog.dismiss(); }
 
     private int dp(int value) { return (int) (value * activity.getResources().getDisplayMetrics().density + 0.5f); }
+
+    /** Tab label for a registered protocol; FTP keeps its own fixed label. */
+    private int tabLabelRes(String protocol) {
+        if (FTP.equals(protocol)) return R.string.network_ftp_tab;
+        return NetworkProtocolRegistry.require(protocol).labelRes();
+    }
+
+    /** Help text for a registered non-FTP protocol, or 0 when it supplies none. */
+    private static int registryHelpRes(String protocol) {
+        NetworkProtocol registered = NetworkProtocolRegistry.get(protocol);
+        return registered == null ? 0 : registered.helpRes();
+    }
+
+    /** Address hint for a registered non-FTP protocol, falling back to the WebDAV hint. */
+    private static int registryAddressRes(String protocol) {
+        NetworkProtocol registered = NetworkProtocolRegistry.get(protocol);
+        if (registered == null || registered.addressHintRes() == 0) return R.string.network_webdav_address;
+        return registered.addressHintRes();
+    }
+
     private MaterialButton textButton(int label) {
         MaterialButton button = (MaterialButton) LayoutInflater.from(activity).inflate(R.layout.item_network_connection_button, null);
         if (label != 0) button.setText(label);
@@ -256,12 +354,31 @@ final class NetworkConnectionsDialog implements AutoCloseable {
         final LinearLayout view;
         final MaterialAutoCompleteTextView saved;
         final EditText name, address, username, password, port, domain;
+        final TextInputLayout passwordBox;
         final MaterialAutoCompleteTextView security;
+        /** SFTP-only sign-in method; null on every other form. */
+        final MaterialAutoCompleteTextView authMode;
+        /** SFTP-only private key block; all null on every other form. */
+        final LinearLayout keyBlock;
+        final MaterialButton chooseKey;
+        final TextView keyName;
+        final EditText passphrase;
+        final TextInputLayout passphraseBox;
+        String privateKeyContents = "";
+        String privateKeyName = "";
+        /** SFTP-only optional host key pin; null on every other form. */
+        final EditText hostKey;
         final MaterialCheckBox remember, pin;
         final MaterialButton delete;
         List<NetworkProfile> profiles = new ArrayList<>();
         List<FtpProfile> ftpProfiles = new ArrayList<>();
         String savedName;
+        /** Endpoint the current host key pin belongs to, so a pin is never reused for another server. */
+        String pinEndpoint;
+        /** Pin value the saved profile holds, so a changed key is recognized as a deliberate reset. */
+        String loadedPin = "";
+        /** True once the user edits the host key field, so an explicit pin is never discarded. */
+        boolean pinTouched;
         boolean loading, dirty;
 
         Form(String p) {
@@ -270,29 +387,83 @@ final class NetworkConnectionsDialog implements AutoCloseable {
             view.setOrientation(LinearLayout.VERTICAL);
             view.setVisibility(View.GONE);
             TextView help = new TextView(activity);
-            help.setText(p.equals("ftp") ? R.string.network_ftp_help
-                    : p.equals("smb") ? R.string.network_smb_help : R.string.network_webdav_help);
+            int helpRes = p.equals("ftp") ? R.string.network_ftp_help
+                    : p.equals("sftp") ? R.string.network_sftp_help
+                    : p.equals("smb") ? R.string.network_smb_help
+                    : registryHelpRes(p);
+            help.setText(helpRes != 0 ? helpRes : R.string.network_webdav_help);
             view.addView(help);
-            TextInputLayout savedBox = UiFields.box(activity, activity.getString(R.string.network_saved_connections));
-            saved = new MaterialAutoCompleteTextView(activity);
+            TextInputLayout savedBox = UiFields.dropdownBox(activity, activity.getString(R.string.network_saved_connections));
+            saved = new MaterialAutoCompleteTextView(savedBox.getContext());
+            UiFields.ensureInputPadding(saved);
             saved.setInputType(InputType.TYPE_NULL);
             savedBox.addView(saved, new LinearLayout.LayoutParams(-1, -2));
-            savedBox.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
             addBox(savedBox);
             name = field(R.string.network_connection_name, InputType.TYPE_CLASS_TEXT);
             address = field(p.equals("ftp") ? R.string.ip_address_hint
-                    : p.equals("smb") ? R.string.network_smb_address : R.string.network_webdav_address,
+                    : p.equals("sftp") ? R.string.network_sftp_address
+                    : p.equals("smb") ? R.string.network_smb_address : registryAddressRes(p),
                     InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             port = p.equals("ftp") ? field(R.string.port, InputType.TYPE_CLASS_NUMBER) : null;
-            username = field(R.string.network_username, InputType.TYPE_CLASS_TEXT);
+            username = field(p.equals("sftp") ? R.string.network_sftp_username
+                    : R.string.network_username, InputType.TYPE_CLASS_TEXT);
+            if (p.equals("sftp")) {
+                TextInputLayout box = UiFields.box(activity, activity.getString(R.string.network_sftp_auth));
+                authMode = new MaterialAutoCompleteTextView(activity);
+                authMode.setInputType(InputType.TYPE_NULL);
+                box.addView(authMode, new LinearLayout.LayoutParams(-1, -2));
+                box.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
+                addBox(box);
+                String[] options = activity.getResources().getStringArray(R.array.network_sftp_auth_options);
+                authMode.setSimpleItems(options);
+                authMode.setText(options[0], false);
+            } else authMode = null;
             password = field(R.string.network_password, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            domain = p.equals("smb") ? field(R.string.network_domain, InputType.TYPE_CLASS_TEXT) : null;
+            passwordBox = boxOf(password);
+            if (p.equals("sftp")) {
+                keyBlock = new LinearLayout(activity);
+                keyBlock.setOrientation(LinearLayout.VERTICAL);
+                chooseKey = textButton(R.string.network_sftp_choose_key);
+                keyBlock.addView(chooseKey, new LinearLayout.LayoutParams(-1, -2));
+                keyName = new TextView(activity);
+                keyName.setText(R.string.network_sftp_key_none);
+                keyName.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall);
+                keyName.setPadding(0, dp(4), 0, dp(4));
+                keyName.setFocusable(true);
+                keyBlock.addView(keyName);
+                LinearLayout.LayoutParams keyParams = new LinearLayout.LayoutParams(-1, -2);
+                keyParams.topMargin = dp(8);
+                view.addView(keyBlock, keyParams);
+                passphrase = field(R.string.network_sftp_key_passphrase,
+                        InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                passphraseBox = boxOf(passphrase);
+                passphraseBox.setEndIconMode(TextInputLayout.END_ICON_PASSWORD_TOGGLE);
+                chooseKey.setOnClickListener(v -> controller.choosePrivateKey(this::onPrivateKeyPicked));
+                authMode.addTextChangedListener(new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                        if (!loading) dirty = true;
+                    }
+                    @Override public void afterTextChanged(Editable s) { applyAuthMode(); }
+                });
+            } else {
+                keyBlock = null; chooseKey = null; keyName = null; passphrase = null; passphraseBox = null;
+            }
+            domain = p.equals("smb") ? field(R.string.network_domain, InputType.TYPE_CLASS_TEXT)
+                    : p.equals("s3") ? field(R.string.network_s3_region, InputType.TYPE_CLASS_TEXT) : null;
+            if (p.equals("sftp")) {
+                TextInputLayout box = UiFields.box(activity, activity.getString(R.string.network_sftp_key_fingerprint));
+                hostKey = UiFields.field(box, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                hostKey.setSingleLine(true);
+                box.setHelperText(activity.getString(R.string.network_sftp_key_help));
+                addBox(box);
+            } else hostKey = null;
             if (p.equals("ftp")) {
-                TextInputLayout box = UiFields.box(activity, activity.getString(R.string.ftp_security));
-                security = new MaterialAutoCompleteTextView(activity);
+                TextInputLayout box = UiFields.dropdownBox(activity, activity.getString(R.string.ftp_security));
+                security = new MaterialAutoCompleteTextView(box.getContext());
+                UiFields.ensureInputPadding(security);
                 security.setInputType(InputType.TYPE_NULL);
                 box.addView(security, new LinearLayout.LayoutParams(-1, -2));
-                box.setEndIconMode(TextInputLayout.END_ICON_DROPDOWN_MENU);
                 addBox(box);
                 security.setSimpleItems(activity.getResources().getStringArray(R.array.ftp_security_options));
             } else security = null;
@@ -320,8 +491,18 @@ final class NetworkConnectionsDialog implements AutoCloseable {
                 @Override public void onTextChanged(CharSequence s, int start, int before, int count) { if (!loading) dirty = true; }
                 @Override public void afterTextChanged(Editable s) {}
             };
-            for (EditText edit : new EditText[]{name, address, port, username, password, domain, security})
+            for (EditText edit : new EditText[]{name, address, port, username, password, domain, security, passphrase})
                 if (edit != null) edit.addTextChangedListener(edits);
+            if (hostKey != null) hostKey.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    // Typing in this field is a deliberate pin (or a deliberate clear).
+                    if (!loading) { dirty = true; pinTouched = true; hostKey.setError(null); }
+                }
+                @Override public void afterTextChanged(Editable s) {}
+            });
+            // Password is the default: hide the key controls before the form is first shown.
+            applyAuthMode();
         }
 
         private void addBox(TextInputLayout box) {
@@ -330,13 +511,87 @@ final class NetworkConnectionsDialog implements AutoCloseable {
             view.addView(box, params);
         }
 
+        /** TextInputLayout moves its EditText into an internal frame, so walk up to find the box. */
+        private static TextInputLayout boxOf(EditText field) {
+            for (ViewParent parent = field.getParent(); parent != null; parent = parent.getParent())
+                if (parent instanceof TextInputLayout) return (TextInputLayout) parent;
+            throw new IllegalStateException("Field is not inside a TextInputLayout");
+        }
+
         private EditText field(int hint, int type) {
             TextInputLayout box = UiFields.box(activity, activity.getString(hint));
-            EditText edit = UiFields.field(box, type);
+            final EditText edit = UiFields.field(box, type);
             edit.setSingleLine(true);
             if (hint == R.string.network_password) box.setEndIconMode(TextInputLayout.END_ICON_PASSWORD_TOGGLE);
+            // A corrected field should stop showing the mistake it had.
+            edit.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    if (!loading) edit.setError(null);
+                }
+                @Override public void afterTextChanged(Editable s) {}
+            });
             addBox(box);
             return edit;
+        }
+
+        /**
+         * Host, port and account together, normalized: what a host key pin is actually valid for.
+         * The host is case-insensitive, but the SSH account name is case-sensitive and is compared
+         * exactly as the profile stores it.
+         * Falls back to the raw text when the address is not yet a usable SFTP URL.
+         */
+        private String endpoint() {
+            String raw = address.getText().toString().trim();
+            String host = raw.toLowerCase(Locale.ROOT);
+            String resolvedPort = port == null ? "22" : port.getText().toString().trim();
+            String account = username.getText().toString();
+            try {
+                URI uri = new URI(raw);
+                if (uri.getHost() != null) {
+                    host = uri.getHost().toLowerCase(Locale.ROOT);
+                    if (host.startsWith("[") && host.endsWith("]"))
+                        host = host.substring(1, host.length() - 1);
+                    resolvedPort = String.valueOf(uri.getPort() == -1 ? 22 : uri.getPort());
+                }
+            } catch (Exception ignored) { /* Validation reports the address problem. */ }
+            return host + "\n" + resolvedPort + "\n" + account;
+        }
+
+        private void clearErrors() {
+            for (EditText edit : new EditText[]{name, address, username, password, port, domain, security, hostKey, passphrase})
+                if (edit != null) edit.setError(null);
+            if (keyName != null) keyName.setError(null);
+            if (chooseKey != null) chooseKey.setError(null);
+        }
+
+        /** True when the SFTP form is set to authenticate with an imported private key. */
+        private boolean keyAuth() {
+            if (authMode == null) return false;
+            String[] options = activity.getResources().getStringArray(R.array.network_sftp_auth_options);
+            CharSequence current = authMode.getText();
+            for (int i = 0; i < options.length; i++) if (options[i].contentEquals(current)) return i == 1;
+            return false;
+        }
+
+        private void applyAuthMode() {
+            if (authMode == null) return;
+            boolean key = keyAuth();
+            passwordBox.setVisibility(key ? View.GONE : View.VISIBLE);
+            keyBlock.setVisibility(key ? View.VISIBLE : View.GONE);
+            passphraseBox.setVisibility(key ? View.VISIBLE : View.GONE);
+        }
+
+        private void onPrivateKeyPicked(PrivateKeyImporter.Result result) {
+            if (!isShowing()) return;
+            privateKeyContents = result.contents;
+            privateKeyName = result.name;
+            keyName.setText(activity.getString(R.string.network_sftp_key_selected, result.name));
+            keyName.setError(null);
+            dirty = true;
+            applyAuthMode();
+            Extensions.showMessage(activity,
+                    activity.getString(R.string.network_sftp_key_imported, result.name));
         }
 
         void refreshSaved() {
@@ -352,14 +607,27 @@ final class NetworkConnectionsDialog implements AutoCloseable {
         void reset() {
             loading = true;
             savedName = null;
+            pinEndpoint = null;
+            loadedPin = "";
+            pinTouched = false;
             name.setText("");
-            address.setText(protocol.equals("ftp") ? "" : protocol.equals("smb") ? "smb://" : "https://");
+            address.setText(protocol.equals("ftp") ? "" : protocol.equals("sftp") ? "sftp://"
+                    : protocol.equals("smb") ? "smb://" : "https://");
             username.setText(""); password.setText("");
+            if (authMode != null) authMode.setText(
+                    activity.getResources().getStringArray(R.array.network_sftp_auth_options)[0], false);
+            privateKeyContents = "";
+            privateKeyName = "";
+            if (passphrase != null) passphrase.setText("");
+            if (keyName != null) keyName.setText(R.string.network_sftp_key_none);
+            applyAuthMode();
             if (port != null) port.setText("21");
             if (domain != null) domain.setText("");
+            if (hostKey != null) hostKey.setText("");
             if (security != null) security.setText(activity.getResources().getStringArray(R.array.ftp_security_options)[0], false);
             pin.setChecked(false); remember.setChecked(false);
             address.setError(null);
+            clearErrors();
             dirty = false; loading = false;
             refreshSaved();
         }
@@ -369,10 +637,35 @@ final class NetworkConnectionsDialog implements AutoCloseable {
             savedName = savedProfile ? profile.name : null;
             name.setText(profile.name); address.setText(profile.address);
             username.setText(profile.username); password.setText(profile.password);
+            if (authMode != null) {
+                String[] options = activity.getResources().getStringArray(R.array.network_sftp_auth_options);
+                boolean key = AUTH_PRIVATE_KEY.equals(profile.authentication);
+                authMode.setText(options[key ? 1 : 0], false);
+                passphrase.setText(profile.privateKeyPassphrase == null ? "" : profile.privateKeyPassphrase);
+                privateKeyContents = profile.privateKey == null ? "" : profile.privateKey;
+                privateKeyName = profile.privateKeyName == null ? "" : profile.privateKeyName;
+                keyName.setText(privateKeyName.isEmpty()
+                        ? activity.getString(R.string.network_sftp_key_none)
+                        : activity.getString(R.string.network_sftp_key_selected, privateKeyName));
+                applyAuthMode();
+            }
             if (domain != null) domain.setText(profile.domain);
+            if (hostKey != null) {
+                String fingerprint = "";
+                try { fingerprint = profile.pinnedFingerprint(); }
+                catch (IllegalArgumentException corrupt) {
+                    // Show the unusable stored value so the user can see and replace it.
+                    fingerprint = profile.hostKeyFingerprint == null ? "" : profile.hostKeyFingerprint.trim();
+                }
+                hostKey.setText(fingerprint);
+                loadedPin = fingerprint;
+                pinEndpoint = fingerprint.isEmpty() ? null : endpoint();
+                pinTouched = false;
+            }
             pin.setChecked(savedProfile && SidebarPins.isPinned(activity, profile.pinId()));
             remember.setChecked(savedProfile);
             address.setError(null);
+            clearErrors();
             dirty = !savedProfile; loading = false;
             refreshSaved();
         }

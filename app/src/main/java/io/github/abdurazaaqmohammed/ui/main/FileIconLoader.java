@@ -60,6 +60,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.github.abdurazaaqmohammed.feature.rive.RiveThumbnailCache;
+import io.github.abdurazaaqmohammed.feature.rive.RiveThumbnailRenderer;
 import io.github.abdurazaaqmohammed.ui.main.MainActivity;
 import io.github.abdurazaaqmohammed.privilege.internal.ShizukuFile;
 import io.github.abdurazaaqmohammed.data.prefs.DirSizeCache;
@@ -133,7 +135,7 @@ public class FileIconLoader {
     }
     private static final Handler badgeHandler = new Handler(Looper.getMainLooper());
 
-    private static Drawable cachedUpFolderIcon, cachedFolderIcon, cachedApkIcon, cachedImageIcon, cachedVideoIcon,
+    private static Drawable cachedUpFolderIcon, cachedFolderIcon, cachedApkIcon, cachedImageIcon, cachedVideoIcon, cachedRiveIcon,
             cachedDexIcon, cachedArscIcon,
             cachedMusicIcon, cachedArchiveIcon, cachedPdfIcon, cachedTextIcon, cachedFileIcon, cachedStickerIcon, cachedElfIcon, cachedImgIcon,
             cachedDbIcon, cachedFontIcon, cachedBinaryIcon, cachedProtoIcon, cachedDocIcon, cachedSheetIcon, cachedSlideIcon, cachedScriptIcon, cachedBackupIcon, cachedCertIcon;
@@ -167,12 +169,12 @@ public class FileIconLoader {
      * adapter). Reading prefs and resolving the active backend used to happen on
      * every bind, which made big folders stutter while scrolling.
      */
-    private final float dateTextSize;
-    private final int dateTextSizePx;
-    private final String datePattern;
+    private float dateTextSize;
+    private int dateTextSizePx;
+    private String datePattern;
     private final boolean elevatedFileOps;
     /** Render Unix permissions instead of dates for non-user-storage rows. */
-    private final boolean showPerms;
+    private boolean showPerms;
     /** always: recursive sizes everywhere; archive: zip metadata only; never: no sizes. */
     private final String folderSizeMode;
     /** Backend readiness snapshotted once per listing; a binder ping per row stuttered scroll. */
@@ -188,6 +190,7 @@ public class FileIconLoader {
     private final Map<String, String> permMemo = new ConcurrentHashMap<>();
     /** Per-listing memo of resolved icons, so classification runs once per path. */
     private final Map<String, Drawable> iconMemo = new ConcurrentHashMap<>();
+    private int loaderThemeVersion;
     private volatile boolean cancelled = false;
 
     private static final class PendingFolderRow {
@@ -258,11 +261,7 @@ public class FileIconLoader {
     public FileIconLoader(MainActivity context, boolean isInZip, boolean metadataOnly) {
         this.context = context;
         this.isInZip = isInZip;
-        this.dateTextSize = UiPrefs.dateSize(UiPrefs.getScale(context));
-        this.dateTextSizePx = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
-                this.dateTextSize, context.getResources().getDisplayMetrics()));
-        this.datePattern = UiPrefs.getDatePattern(context);
-        this.showPerms = UiPrefs.showFilePermissions(context);
+        reloadDisplayPrefs();
         String mode;
         try {
             mode = PreferenceManager.getDefaultSharedPreferences(context)
@@ -279,10 +278,35 @@ public class FileIconLoader {
         this.elevatedFileOps = elevated;
         // Ready checks are binder IPC on Shizuku (pingBinder + checkSelfPermission).
         // One loader serves one listing, so decide once rather than on every bind.
+        // Never exec su just to render a listing: root stats only count once
+        // root mode was picked in Settings (which probes) and confirmed there.
         this.elevatedStatsAvailable = elevated
-                || PrivilegeManager.Root.isRootAvailable(context)
+                || (PrivilegeManager.Root.isRootMode(context)
+                        && PrivilegeManager.Root.isRootAvailableCached(context))
                 || PrivilegeManager.Shizuku.ready();
         ensureCachedIcons(context, context.theme);
+        this.loaderThemeVersion = iconThemeVersion;
+    }
+
+    private void syncThemeIcons() {
+        ensureCachedIcons(context, context.theme);
+        if (loaderThemeVersion != iconThemeVersion) {
+            loaderThemeVersion = iconThemeVersion;
+            iconMemo.clear();
+        }
+    }
+
+    /** Refreshes display prefs (scale, date format, permissions) after Settings edits. */
+    public void reloadDisplayPrefs() {
+        this.dateTextSize = UiPrefs.dateSize(UiPrefs.getScale(context));
+        this.dateTextSizePx = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                this.dateTextSize, context.getResources().getDisplayMetrics()));
+        this.datePattern = UiPrefs.getDatePattern(context);
+        boolean nextShowPerms = UiPrefs.showFilePermissions(context);
+        if (nextShowPerms != this.showPerms) {
+            this.showPerms = nextShowPerms;
+            permMemo.clear();
+        }
     }
 
     public static Drawable getCachedApkIcon() {
@@ -291,6 +315,7 @@ public class FileIconLoader {
 
     /** Configures the ".." parent navigation row with its distinct 3D parent folder icon. */
     public void setupUpView(ImageView icon, TextView detail) {
+        syncThemeIcons();
         icon.setTag(null);
         icon.setImageDrawable(cachedUpFolderIcon);
         if (detail != null) {
@@ -303,6 +328,7 @@ public class FileIconLoader {
     /** Listing metadata only: no thumbnails, content sniffing, shell stats or folder walks. */
     public void setupMetadataView(String name, boolean directory, long size, long modified,
                                   boolean up, ImageView icon, TextView detail) {
+        syncThemeIcons();
         icon.setTag(null);
         detail.setTag(null);
         icon.setImageDrawable(up ? cachedUpFolderIcon : (directory ? cachedFolderIcon : resolveNonFolderIcon(name, icon, false)));
@@ -322,6 +348,7 @@ public class FileIconLoader {
 
     public void setupZipEntryView(ZipEntryInfo zipEntry, ImageView fileIconView, TextView fileDateView) {
         if (zipEntry == null) return;
+        syncThemeIcons();
         if (zipEntry.isDirectory() && "..".equals(zipEntry.getName())) {
             fileIconView.setImageDrawable(cachedUpFolderIcon);
             fileDateView.setVisibility(View.INVISIBLE);
@@ -479,6 +506,7 @@ public class FileIconLoader {
     }
 
     public void setupFileView(File file, ImageView fileIconView, TextView fileDateView) {
+        syncThemeIcons();
         long[] meta = metaOf(file);
         if (meta[0] == 1) {
             fileIconView.setImageDrawable(cachedFolderIcon);
@@ -1088,9 +1116,12 @@ public class FileIconLoader {
         }
         if (claimed.isEmpty()) return;
         try {
-            boolean needsElevatedProbe = PrivilegeManager.Root.isRootAvailableCached(context)
+            boolean needsElevatedProbe = (PrivilegeManager.Root.isRootMode(context)
+                        && PrivilegeManager.Root.isRootAvailableCached(context))
                     || PrivilegeManager.active(context) == PrivilegeManager.Backend.ROOT;
-            if (!needsElevatedProbe) {
+            // Unreadable/system dirs only justify a live su probe when the user
+            // already selected Root mode in Settings; never prompt on first launch.
+            if (!needsElevatedProbe && PrivilegeManager.Root.isRootMode(context)) {
                 for (File d : claimed) {
                     String p = d.getAbsolutePath();
                     if (!isUserStorage(p) || PrivilegeManager.Shizuku.isAndroidDataPath(p) || !d.canRead()) {
@@ -1558,7 +1589,7 @@ public class FileIconLoader {
         if (!isInZip) {
             Drawable cached = iconCache.get(path);
             if (cached != null) {
-                fileIconView.setImageDrawable(cached);
+                fileIconView.setImageDrawable(cloneForView(cached));
                 return;
             }
         }
@@ -1604,6 +1635,9 @@ public class FileIconLoader {
             }
         } else if (FileUtils.matchExt(ext, FileUtils.AUDIO_EXTS)) {
             resolved = cachedMusicIcon;
+        } else if (".riv".equals(ext)) {
+            resolved = cachedRiveIcon;
+            if (loadContent) loadRiveThumbnailAsync(path, fileIconView);
         } else if (FileUtils.matchExt(ext, FileUtils.ARCHIVE_EXTS)) {
             resolved = cachedArchiveIcon;
         } else if (".pdf".equals(ext)) {
@@ -1756,18 +1790,32 @@ public class FileIconLoader {
                 || ".apkm".equals(extWithDot) || ".aspk".equals(extWithDot);
     }
 
+    private Drawable cloneForView(Drawable drawable) {
+        if (drawable == null) return null;
+        Drawable.ConstantState state = drawable.getConstantState();
+        return state != null ? state.newDrawable(context.getResources()) : drawable;
+    }
+
     private void loadApkIconAsync(String path, ImageView fileIconView) {
         fileIconView.setTag(path);
         int themeAtStart = iconThemeVersion;
         iconLoaderService.execute(() -> {
             if (!path.equals(fileIconView.getTag())) return;
             try {
-                Drawable icon = ApkIconHelper.getApkIcon(context, path);
+                Drawable icon = iconCache.get(path);
+                if (icon == null) {
+                    icon = ApkIconHelper.getApkIcon(context, path);
+                    if (icon != null && iconThemeVersion == themeAtStart) {
+                        iconCache.put(path, icon);
+                    }
+                }
                 if (icon != null && iconThemeVersion == themeAtStart) {
-                    iconCache.put(path, icon);
+                    final Drawable finalIcon = icon;
                     AppExecutors.runOnUiIfAlive(context, () -> {
                         if (iconThemeVersion != themeAtStart) return;
-                        if (path.equals(fileIconView.getTag())) fileIconView.setImageDrawable(icon);
+                        if (path.equals(fileIconView.getTag())) {
+                            fileIconView.setImageDrawable(cloneForView(finalIcon));
+                        }
                     });
                 }
             } catch (Exception ignored) {}
@@ -1809,7 +1857,46 @@ public class FileIconLoader {
         iconCache.put(path, icon);
         AppExecutors.runOnUiIfAlive(context, () -> {
             if (iconThemeVersion != themeAtStart) return;
-            if (path.equals(fileIconView.getTag())) fileIconView.setImageDrawable(icon);
+            if (path.equals(fileIconView.getTag())) fileIconView.setImageDrawable(cloneForView(icon));
+        });
+    }
+
+    /**
+     * Rive rows keep the branded type icon until a real frame exists. The
+     * viewer drops a frame into {@link RiveThumbnailCache} after a successful
+     * load; a row without one asks the off-screen renderer for a small frame,
+     * which stays queued behind scrolling work and is skipped on failure.
+     */
+    private void loadRiveThumbnailAsync(String path, ImageView fileIconView) {
+        if (isInZip || path == null) return;
+        fileIconView.setTag(path);
+        int themeAtStart = iconThemeVersion;
+        File file = new File(resolveAccessiblePath(path));
+        iconLoaderService.execute(() -> {
+            if (!path.equals(fileIconView.getTag()) || iconThemeVersion != themeAtStart) return;
+            Bitmap cached = RiveThumbnailCache.load(context, file, THUMB_RENDER_PX);
+            if (cached != null) {
+                applyLoadedThumbnail(path, fileIconView,
+                        new BitmapDrawable(context.getResources(), cached), themeAtStart);
+                return;
+            }
+            if (RiveThumbnailCache.hasFailure(context, file)) return;
+            AppExecutors.runOnUiIfAlive(context, () -> {
+                if (!path.equals(fileIconView.getTag()) || iconThemeVersion != themeAtStart) return;
+                RiveThumbnailRenderer.request(context, file, THUMB_RENDER_PX, bitmap -> {
+                    if (bitmap == null) return;
+                    if (iconThemeVersion != themeAtStart) {
+                        bitmap.recycle();
+                        return;
+                    }
+                    RiveThumbnailCache.storeAsync(context, file, bitmap);
+                    Drawable drawable = new BitmapDrawable(context.getResources(), bitmap);
+                    iconCache.put(path, drawable);
+                    if (path.equals(fileIconView.getTag())) {
+                        fileIconView.setImageDrawable(cloneForView(drawable));
+                    }
+                });
+            });
         });
     }
 
@@ -1855,6 +1942,7 @@ public class FileIconLoader {
         cachedApkIcon = FileIconSpec.APK.drawable(context);
         cachedImageIcon = FileIconSpec.IMAGE.drawable(context);
         cachedVideoIcon = FileIconSpec.VIDEO.drawable(context);
+        cachedRiveIcon = FileIconSpec.RIVE.drawable(context);
         cachedMusicIcon = FileIconSpec.AUDIO.drawable(context);
         cachedArscIcon = FileIconSpec.ARSC.drawable(context);
         cachedDexIcon = FileIconSpec.DEX.drawable(context);
@@ -1936,17 +2024,28 @@ public class FileIconLoader {
         if (bitmap == null && !resolvedPath.equals(path)) {
             bitmap = decodeBitmapFromFile(path);
         }
-        if (bitmap == null && (path.startsWith("/data/") || isRootAccessAvailable())) {
-            bitmap = decodeBitmapViaRootStream(path);
+        if (bitmap == null) {
+            bitmap = loadImageThumbnailElevated(path);
         }
         return bitmap;
     }
 
-    private static boolean isRootAccessAvailable() {
+    private static Bitmap loadImageThumbnailElevated(String path) {
         try {
-            return PrivilegeManager.Root.isRootAvailable(App.getInstance());
+            Context app = App.getInstance();
+            if (app == null) return null;
+            PrivilegeManager.Backend backend = PrivilegeManager.active(app);
+            if (backend == PrivilegeManager.Backend.NONE) return null;
+            if (!PrivilegeManager.Files.needsElevated(app, path)) return null;
+            if (backend == PrivilegeManager.Backend.ROOT) {
+                return decodeBitmapViaRootStream(path);
+            }
+            if (backend == PrivilegeManager.Backend.SHIZUKU) {
+                return decodeBitmapViaShizukuStream(path);
+            }
+            return null;
         } catch (Throwable t) {
-            return false;
+            return null;
         }
     }
 
@@ -1982,35 +2081,92 @@ public class FileIconLoader {
 
     private static Bitmap decodeBitmapViaRootStream(String path) {
         try {
-            if (!PrivilegeManager.Root.isRootAvailable(App.getInstance())) return null;
+            Context app = App.getInstance();
+            if (app == null || !PrivilegeManager.Root.isRootMode(app)
+                    || !PrivilegeManager.Root.isRootAvailable(app)) return null;
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            PrivilegeManager.Root.streamFromRoot(App.getInstance(), path, baos, 2 * 1024 * 1024); // Up to 2MB for thumbnail
+            PrivilegeManager.Root.streamFromRoot(app, path, baos, 2 * 1024 * 1024); // Up to 2MB for thumbnail
             byte[] data = baos.toByteArray();
             if (data == null || data.length == 0) return null;
-            if (SvgRenderer.isSvgName(path)) {
-                return SvgRenderer.decodeBytes(data, 160);
-            }
-
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(data, 0, data.length, options);
-
-            int width = options.outWidth;
-            int height = options.outHeight;
-            if (width <= 0 || height <= 0) return null;
-
-            int scale = 1;
-            while (Math.max(width, height) / 2 >= 256) {
-                width /= 2;
-                height /= 2;
-                scale *= 2;
-            }
-
-            options.inSampleSize = scale;
-            options.inJustDecodeBounds = false;
-            return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+            return decodeBitmapFromBytes(path, data);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * Mirrors {@link #decodeBitmapViaRootStream} for the Shizuku backend, so
+     * images under Android/data (or other unreadable paths) still get
+     * thumbnails on non-rooted devices.
+     */
+    private static Bitmap decodeBitmapViaShizukuStream(String path) {
+        try {
+            if (!PrivilegeManager.Shizuku.ready()) return null;
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            PrivilegeManager.Shizuku.streamFrom(App.getInstance(), path, baos, 2 * 1024 * 1024); // Up to 2MB for thumbnail
+            byte[] data = baos.toByteArray();
+            if (data == null || data.length == 0) return null;
+            return decodeBitmapFromBytes(path, data);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Bitmap decodeBitmapFromBytes(String path, byte[] data) {
+        if (SvgRenderer.isSvgName(path)) {
+            return SvgRenderer.decodeBytes(data, 160);
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+
+        int width = options.outWidth;
+        int height = options.outHeight;
+        if (width <= 0 || height <= 0) return null;
+
+        int scale = 1;
+        while (Math.max(width, height) / 2 >= 256) {
+            width /= 2;
+            height /= 2;
+            scale *= 2;
+        }
+
+        options.inSampleSize = scale;
+        options.inJustDecodeBounds = false;
+        return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+    }
+
+    /** Videos larger than this stay on the default icon; staging a 2GB file for a thumbnail costs more than it returns. */
+    private static final long VIDEO_THUMBNAIL_STAGE_LIMIT = 64L * 1024 * 1024;
+
+    /**
+     * MP4 metadata usually sits at the file tail, so streaming the head yields no
+     * frame. Stage the whole file through the privileged backend instead, capped
+     * at {@link #VIDEO_THUMBNAIL_STAGE_LIMIT} so a huge video never gets copied
+     * just to draw a 160dp icon.
+     */
+    private static Bitmap loadVideoThumbnailElevated(String path) {
+        File staged = null;
+        try {
+            Context app = App.getInstance();
+            if (app == null || PrivilegeManager.active(app) == PrivilegeManager.Backend.NONE) {
+                return null;
+            }
+            if (!PrivilegeManager.Files.needsElevated(app, path)) {
+                return null;
+            }
+            long size = PrivilegeManager.Files.getSize(app, path);
+            if (size <= 0 || size > VIDEO_THUMBNAIL_STAGE_LIMIT) return null;
+            staged = PrivilegeManager.Staging.stageForRead(app, path);
+            if (staged == null || !staged.isFile()) return null;
+            return ThumbnailUtils.createVideoThumbnail(staged.getAbsolutePath(), MediaStore.Video.Thumbnails.MINI_KIND);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (staged != null) {
+                //noinspection ResultOfMethodCallIgnored
+                staged.delete();
+            }
         }
     }
 
@@ -2022,9 +2178,10 @@ public class FileIconLoader {
         } catch (Throwable ignored) {}
         if (!resolvedPath.equals(path)) {
             try {
-                return ThumbnailUtils.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND);
+                Bitmap b = ThumbnailUtils.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND);
+                if (b != null) return b;
             } catch (Throwable ignored) {}
         }
-        return null;
+        return loadVideoThumbnailElevated(path);
     }
 }

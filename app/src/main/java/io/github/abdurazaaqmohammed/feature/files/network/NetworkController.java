@@ -57,6 +57,9 @@ public final class NetworkController {
     private final ConcurrentHashMap<String, RemoteSpace.Report> spaceReports = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> spaceCheckTimes = new ConcurrentHashMap<>();
     private final ActivityResultLauncher<String> localPermission;
+    /** Registered here, before STARTED; a dialog cannot register it lazily on click. */
+    private final ActivityResultLauncher<String[]> privateKeyPicker;
+    private Consumer<PrivateKeyImporter.Result> keyImportCallback;
 
     public NetworkController(MainActivity activity) {
         this.activity = activity;
@@ -67,6 +70,37 @@ public final class NetworkController {
             if (granted) { if (pending != null) pending.run(); }
             else Extensions.showMessage(activity, R.string.network_permission_denied);
         });
+        // "*/*" deliberately: OpenSSH private keys often have no suffix, so no extension filter.
+        privateKeyPicker = activity.registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+            Consumer<PrivateKeyImporter.Result> callback = keyImportCallback;
+            keyImportCallback = null;
+            if (uri == null || callback == null || closed || activity.isDestroyed()) return;
+            AppExecutors.io().execute(() -> {
+                try {
+                    PrivateKeyImporter.Result result = new PrivateKeyImporter(activity).read(uri);
+                    activity.handler.post(() -> {
+                        if (!closed && !activity.isDestroyed()) callback.accept(result);
+                    });
+                } catch (PrivateKeyImporter.TooLargeException e) {
+                    activity.handler.post(() -> {
+                        if (!closed && !activity.isDestroyed())
+                            Extensions.showMessage(activity, R.string.network_sftp_key_import_too_large);
+                    });
+                } catch (Exception e) {
+                    activity.handler.post(() -> {
+                        if (!closed && !activity.isDestroyed())
+                            Extensions.showMessage(activity, R.string.network_sftp_key_import_failed);
+                    });
+                }
+            });
+        });
+    }
+
+    /** Opens the private key document picker and delivers the imported contents on the UI thread. */
+    public void choosePrivateKey(Consumer<PrivateKeyImporter.Result> onPicked) {
+        if (closed) return;
+        keyImportCallback = onPicked;
+        privateKeyPicker.launch(new String[]{"*/*"});
     }
 
     public void showConnections() { showConnectionDialog("ftp"); }
@@ -114,7 +148,11 @@ public final class NetworkController {
     }
 
     private void persist(NetworkProfile profile, boolean pin) throws Exception {
-        new NetworkProfileStore(activity).put(profile);
+        persist(profile, pin, false);
+    }
+
+    private void persist(NetworkProfile profile, boolean pin, boolean learnedHostKey) throws Exception {
+        new NetworkProfileStore(activity).put(profile, learnedHostKey);
         spaceReports.remove(profile.pinId());
         if (profile.previousName != null) spaceReports.remove(profile.protocol + ":" + profile.previousName);
         if (pin) SidebarPins.add(activity, profile.pinId());
@@ -185,23 +223,108 @@ public final class NetworkController {
 
     private void connectReady(NetworkProfile profile, boolean remember, boolean pin, boolean pane1) {
         RemoteFile[] root = {null};
+        String[] learned = {null};
+        boolean[] repinSaved = {false};
         runOperation(activity.getString(R.string.connecting_to, profile.name), () -> {
             RemoteClient client = profile.connect();
             try {
                 RemoteEntry entry = client.stat("");
                 if (entry == null || !entry.directory) throw new IOException("Connection root is not a folder");
                 checkpoint();
-                if (remember) persist(profile, pin);
+                // Record the pinned key before saving, so the stored profile can never
+                // describe a key this profile has not actually verified.
+                String adopted = adoptHostKey(profile, client);
+                learned[0] = adopted;
+                // Check a concurrently saved pin before either persistence path can replace it.
+                // To deliberately reset a saved key, save the cleared field before connecting.
+                if (remember) persist(profile, pin, adopted != null);
+                else if (adopted != null) repinSaved[0] = persistFingerprint(profile);
                 synchronized (clients) {
                     if (closed) throw new IOException("Connection closed");
                     clients.add(client);
                 }
-                root[0] = RemoteFile.root(new RemoteFile.Connection(client, profile.canonicalAddress(), profile.pinId(), profile.storageIdentity()));
+                root[0] = RemoteFile.root(new RemoteFile.Connection(client, profile.canonicalAddress(), profile.pinId(),
+                        profile.storageIdentity(), profile));
             } catch (Exception e) { client.close(); throw e; }
         }, () -> {
             activity.loadFolderInPane(root[0], pane1, true);
-            if (remember) activity.refreshSidebarAsync(activity.getSidebarSectionOrder());
+            if (remember || repinSaved[0]) activity.refreshSidebarAsync(activity.getSidebarSectionOrder());
+            showLearnedHostKey(learned[0]);
         });
+    }
+
+    /**
+     * Stores a newly learned host key on the already-saved profile with the same identity,
+     * leaving the stored name, password and sidebar pin untouched.
+     */
+    private boolean persistFingerprint(NetworkProfile profile) throws Exception {
+        return new NetworkProfileStore(activity).pinHostKey(profile);
+    }
+
+    /**
+     * Copies a newly learned SFTP host key onto the profile and returns it, or null when
+     * nothing was learned. Only a first-use connection reports a new key.
+     */
+    private static String adoptHostKey(NetworkProfile profile, RemoteClient client) {
+        if (!(client instanceof SftpClient)) return null;
+        SftpClient sftp = (SftpClient) client;
+        if (!sftp.learnedHostKey()) return null;
+        String learned = sftp.hostKeyFingerprint();
+        if (learned == null || learned.isEmpty()) return null;
+        profile.hostKeyFingerprint = learned;
+        return learned;
+    }
+
+    /** Shows the pinned key once, so the user can compare it with the server's records. */
+    private void showLearnedHostKey(String fingerprint) {
+        if (fingerprint == null || fingerprint.isEmpty()) return;
+        activity.handler.post(() -> {
+            if (!closed && !activity.isDestroyed())
+                Extensions.showMessage(activity,
+                        activity.getString(R.string.network_sftp_key_pinned, fingerprint));
+        });
+    }
+
+    /** Reopens an SMB session whose share was closed while the app was backgrounded. */
+    public RemoteFile reconnectClosedSmbShare(RemoteFile stale) throws IOException {
+        NetworkProfile profile = stale.connection.profile;
+        if (closed || profile == null || !"smb".equals(profile.protocol))
+            throw new IOException("SMB connection cannot be restored");
+
+        RemoteClient client = profile.connect();
+        try {
+            RemoteEntry root = client.stat("");
+            if (root == null || !root.directory) throw new IOException("Connection root is not a folder");
+            checkpoint();
+            synchronized (clients) {
+                if (closed) throw new IOException("Connection closed");
+                clients.add(client);
+                clients.remove(stale.connection.client);
+            }
+            RemoteFile.Connection connection = new RemoteFile.Connection(client, stale.connection.address,
+                    stale.connection.storageId, stale.connection.storageIdentity, profile);
+            try {
+                AppExecutors.io().execute(() -> {
+                    try { stale.connection.client.close(); } catch (Exception ignored) {}
+                });
+            } catch (RuntimeException rejected) {
+                try { stale.connection.client.close(); } catch (Exception ignored) {}
+            }
+            return new RemoteFile(connection, stale.entry);
+        } catch (Exception e) {
+            synchronized (clients) { clients.remove(client); }
+            client.close();
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Could not reconnect to SMB share", e);
+        }
+    }
+
+    public static boolean isClosedSmbShareFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            String message = cause.getMessage();
+            if (message != null && message.contains("DiskShare has already been closed")) return true;
+        }
+        return false;
     }
 
     public RemoteSpace spaceForProfile(NetworkProfile profile) {
@@ -405,6 +528,7 @@ public final class NetworkController {
     public void close() {
         closed = true;
         pendingConnection = null;
+        keyImportCallback = null;
         if (connections != null) connections.close();
         workers.shutdownNow();
         // Socket/logoff teardown must not block Android's UI thread.

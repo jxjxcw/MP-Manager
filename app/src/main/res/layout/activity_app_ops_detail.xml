@@ -51,7 +51,8 @@
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingHorizontal="16dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
             android:paddingTop="4dp"
             android:paddingBottom="10dp"
             android:background="?android:attr/colorBackground">
@@ -451,7 +452,7 @@
                             android:padding="14dp"
                             android:text="@string/app_ops_action_clear_data"
                             android:textSize="14sp"
-                            android:textColor="#F44336"
+                            android:textColor="?attr/colorError"
                             android:background="?attr/selectableItemBackground" />
 
                         <TextView
@@ -461,7 +462,7 @@
                             android:padding="14dp"
                             android:text="@string/app_ops_action_uninstall"
                             android:textSize="14sp"
-                            android:textColor="#F44336"
+                            android:textColor="?attr/colorError"
                             android:background="?attr/selectableItemBackground" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>

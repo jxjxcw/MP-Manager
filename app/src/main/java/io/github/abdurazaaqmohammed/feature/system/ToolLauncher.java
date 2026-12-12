@@ -12,10 +12,15 @@ import io.github.abdurazaaqmohammed.feature.apk.APKExtractorActivity;
 import io.github.abdurazaaqmohammed.feature.apk.JiaguDumpDialog;
 import io.github.abdurazaaqmohammed.feature.files.BookmarkShortcuts;
 import io.github.abdurazaaqmohammed.feature.dumper.PartitionDumperDialog;
-import io.github.abdurazaaqmohammed.feature.freestyle.FreeStylePickerActivity;
+import io.github.abdurazaaqmohammed.feature.httpserv.HttpFileServerActivity;
 import io.github.abdurazaaqmohammed.feature.system.appops.AppOpsActivity;
 import io.github.abdurazaaqmohammed.feature.system.ocr.ScreenOcrActivity;
 import io.github.abdurazaaqmohammed.feature.system.shell.CommandShellActivity;
+import io.github.abdurazaaqmohammed.feature.webpreview.ui.JavaScriptConsoleActivity;
+import io.github.abdurazaaqmohammed.feature.webpreview.ui.LiveReloadActivity;
+import io.github.abdurazaaqmohammed.feature.webpreview.ui.ProjectPreviewActivity;
+import io.github.abdurazaaqmohammed.feature.webpreview.ui.ResponsiveInspectorActivity;
+import io.github.abdurazaaqmohammed.feature.webpreview.ui.WebPreviewStudioActivity;
 import io.github.abdurazaaqmohammed.mcp.McpServerActivity;
 import io.github.abdurazaaqmohammed.ui.common.base.BaseActivity;
 import io.github.abdurazaaqmohammed.ui.main.MainActivity;
@@ -70,19 +75,29 @@ public final class ToolLauncher {
             case "documents" -> DocumentsBrowserActivity.class;
             case "storagemanager" -> StorageManagerActivity.class;
             case "wifi" -> WifiManagerActivity.class;
-            case "adb" -> AdbBrowserActivity.class;
             case "mcp_server" -> McpServerActivity.class;
+            case "http_server" -> HttpFileServerActivity.class;
+            case "lan_transfer" ->
+                    io.github.abdurazaaqmohammed.feature.lan.LanTransferActivity.class;
             case "logcat" -> LogcatActivity.class;
             case "frida_console" -> FridaConsoleActivity.class;
             case "command_shell" -> CommandShellActivity.class;
             case "app_ops" -> AppOpsActivity.class;
+            case "process_monitor" -> ProcessMonitorActivity.class;
             case "set_edit" -> SetEditActivity.class;
-            case "free_style" -> FreeStylePickerActivity.class;
+            case "web_preview_studio" -> WebPreviewStudioActivity.class;
+            case "web_live_reload" -> LiveReloadActivity.class;
+            case "web_responsive_inspector" -> ResponsiveInspectorActivity.class;
+            case "web_js_console" -> JavaScriptConsoleActivity.class;
+            case "web_project_preview" -> ProjectPreviewActivity.class;
+            case "file_crypto" -> io.github.abdurazaaqmohammed.feature.crypto.FileCryptoActivity.class;
             case "tools", "partition_dumper", "jiagu_dumper" -> ToolsHubActivity.class;
-            case "recycle_bin", "ftp_server", "network_client", "layout", "color_picker" -> MainActivity.class;
+            case "recycle_bin", "ftp_server", "network_client", "archive_passwords", "layout",
+                    "color_picker" -> MainActivity.class;
             // No standalone DB browser activity exists: open the file browser at
             // /data/data, where tapping a database opens the editor automatically.
             case "sqlite_editor" -> MainActivity.class;
+            case "native_re" -> io.github.abdurazaaqmohammed.feature.re.ui.NativeReActivity.class;
             default -> null;
         };
         if (destination == null) return null;

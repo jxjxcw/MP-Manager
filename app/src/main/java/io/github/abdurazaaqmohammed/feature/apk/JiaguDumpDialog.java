@@ -32,6 +32,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.abdurazaaqmohammed.MPManager.R;
 import io.github.abdurazaaqmohammed.privilege.api.PrivilegeManager;
+import io.github.abdurazaaqmohammed.ui.UiFields;
+import io.github.abdurazaaqmohammed.ui.common.base.BaseDialog;
+import io.github.abdurazaaqmohammed.ui.common.util.AppFont;
+import io.github.abdurazaaqmohammed.ui.common.util.DialogUtil;
+import io.github.abdurazaaqmohammed.ui.common.util.UiButtons;
 import io.github.abdurazaaqmohammed.util.misc.AppExecutors;
 
 /**
@@ -49,64 +54,79 @@ public final class JiaguDumpDialog {
 
     public static void show(AppCompatActivity activity, String prefillPackage) {
         if (!PrivilegeManager.Root.isRootAvailable(activity)) {
-            new MaterialAlertDialogBuilder(activity)
+            showDialog(BaseDialog.builder(activity)
                     .setTitle(R.string.jiagu_dumper_title)
                     .setMessage(R.string.jiagu_root_required)
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show();
+                    .setPositiveButton(android.R.string.ok, null));
             return;
         }
 
-        int pad = (int) (16 * activity.getResources().getDisplayMetrics().density);
-        LinearLayout root = new LinearLayout(activity);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(activity);
+        android.content.Context dialogContext = builder.getContext();
+        int pad = UiButtons.dp(dialogContext, 16);
+        LinearLayout root = new LinearLayout(dialogContext);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(pad, pad, pad, 0);
 
         List<String> packages = JiaguDumpEngine.installedPackages(activity);
-        ArrayAdapter<String> suggestions = new ArrayAdapter<>(activity,
+        ArrayAdapter<String> suggestions = new ArrayAdapter<>(dialogContext,
                 android.R.layout.simple_dropdown_item_1line, packages);
 
-        TextInputLayout pkgLayout = new TextInputLayout(activity);
-        pkgLayout.setHint(activity.getString(R.string.jiagu_package_hint));
-        AutoCompleteTextView pkgInput = new AutoCompleteTextView(activity);
+        TextInputLayout pkgLayout = UiFields.box(dialogContext,
+                dialogContext.getString(R.string.jiagu_package_hint));
+        AutoCompleteTextView pkgInput = new AutoCompleteTextView(dialogContext);
+        AppFont.applyTo(pkgInput);
+        UiFields.ensureInputPadding(pkgInput);
         pkgInput.setAdapter(suggestions);
         pkgInput.setThreshold(1);
         pkgInput.setSingleLine(true);
-        pkgLayout.addView(pkgInput);
+        pkgLayout.addView(pkgInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         if (prefillPackage != null && !prefillPackage.isEmpty()) {
             pkgInput.setText(prefillPackage);
         }
         // "pick from installed apps" button: full package list with app labels
-        MaterialButton pick = new MaterialButton(
-                activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-        pick.setText(R.string.jiagu_pick_app);
-        pick.setOnClickListener(v -> showAppPicker(activity, packages, pkgInput));
-        root.addView(pick);
+        MaterialButton pick = UiButtons.create(dialogContext, R.string.jiagu_pick_app,
+                UiButtons.Variant.OUTLINED);
+        AppFont.applyTo(pick);
+        pick.setOnClickListener(v -> showAppPicker(activity, packages, pkgInput, dialogContext));
+        LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        int fieldGap = UiButtons.dp(dialogContext, 8);
+        pickLp.setMargins(0, fieldGap, 0, fieldGap);
+        root.addView(pick, pickLp);
         root.addView(pkgLayout);
 
-        TextInputLayout waitLayout = new TextInputLayout(activity);
-        waitLayout.setHint(activity.getString(R.string.jiagu_wait_hint));
-        EditText waitInput = new EditText(activity);
-        waitInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        TextInputLayout waitLayout = UiFields.box(dialogContext,
+                dialogContext.getString(R.string.jiagu_wait_hint));
+        EditText waitInput = UiFields.field(waitLayout, InputType.TYPE_CLASS_NUMBER);
+        AppFont.applyTo(waitInput);
         waitInput.setText("15");
-        waitLayout.addView(waitInput);
-        root.addView(waitLayout);
+        LinearLayout.LayoutParams waitLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        waitLp.topMargin = fieldGap;
+        root.addView(waitLayout, waitLp);
 
-        TextInputLayout apkLayout = new TextInputLayout(activity);
-        apkLayout.setHint(activity.getString(R.string.jiagu_apk_path_hint));
-        EditText apkInput = new EditText(activity);
+        TextInputLayout apkLayout = UiFields.box(dialogContext,
+                dialogContext.getString(R.string.jiagu_apk_path_hint));
+        EditText apkInput = UiFields.field(apkLayout, InputType.TYPE_CLASS_TEXT);
+        AppFont.applyTo(apkInput);
         apkInput.setSingleLine(true);
-        apkLayout.addView(apkInput);
-        root.addView(apkLayout);
+        LinearLayout.LayoutParams apkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        apkLp.topMargin = fieldGap;
+        apkLp.bottomMargin = fieldGap;
+        root.addView(apkLayout, apkLp);
 
-        TextView logView = new TextView(activity);
+        // Intentional monospace log data, not app-font chrome.
+        TextView logView = new TextView(dialogContext);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextSize(11);
         logView.setTextIsSelectable(true);
         logView.setMovementMethod(new ScrollingMovementMethod());
-        ScrollView logScroll = new ScrollView(activity);
+        ScrollView logScroll = new ScrollView(dialogContext);
         logScroll.addView(logView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (220 * activity.getResources().getDisplayMetrics().density)));
+                ViewGroup.LayoutParams.MATCH_PARENT, UiButtons.dp(dialogContext, 220)));
         root.addView(logScroll);
 
         StringBuilder logBuf = new StringBuilder();
@@ -120,13 +140,11 @@ public final class JiaguDumpDialog {
             rerender.run();
         });
 
-        AlertDialog dialog = new MaterialAlertDialogBuilder(activity)
+        AlertDialog dialog = showDialog(builder
                 .setTitle(R.string.jiagu_dumper_title)
                 .setView(root)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setNeutralButton(R.string.jiagu_dump_start, null)
-                .create();
-        dialog.show();
+                .setNeutralButton(R.string.jiagu_dump_start, null));
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             if (!busy.compareAndSet(false, true)) return;
             final String pkg = pkgInput.getText() == null ? "" : pkgInput.getText().toString().trim();
@@ -185,9 +203,24 @@ public final class JiaguDumpDialog {
         });
     }
 
+    private static AlertDialog showDialog(MaterialAlertDialogBuilder builder) {
+        AlertDialog dialog = DialogUtil.showHorizontal(builder);
+        applyDialogChrome(dialog);
+        return dialog;
+    }
+
+    private static void applyDialogChrome(AlertDialog dialog) {
+        if (dialog == null) return;
+        AppFont.applyTo(dialog.findViewById(androidx.appcompat.R.id.alertTitle));
+        AppFont.applyTo(dialog.findViewById(android.R.id.message));
+        AppFont.applyTo(dialog.getButton(AlertDialog.BUTTON_POSITIVE));
+        AppFont.applyTo(dialog.getButton(AlertDialog.BUTTON_NEGATIVE));
+        AppFont.applyTo(dialog.getButton(AlertDialog.BUTTON_NEUTRAL));
+    }
+
     /** Dialog listing installed apps (label + package); tapping fills the package field. */
     private static void showAppPicker(AppCompatActivity activity, List<String> packages,
-                                      AutoCompleteTextView target) {
+                                      AutoCompleteTextView target, android.content.Context dialogContext) {
         PackageManager pm = activity.getPackageManager();
         List<String> rows = new ArrayList<>();
         for (String pkg : packages) {
@@ -199,10 +232,9 @@ public final class JiaguDumpDialog {
             }
             rows.add(label);
         }
-        new MaterialAlertDialogBuilder(activity)
+        showDialog(BaseDialog.builder(dialogContext)
                 .setTitle(R.string.jiagu_pick_app)
                 .setItems(rows.toArray(new String[0]), (d, which) -> target.setText(packages.get(which)))
-                .setNegativeButton(android.R.string.cancel, null)
-                .show();
+                .setNegativeButton(android.R.string.cancel, null));
     }
 }

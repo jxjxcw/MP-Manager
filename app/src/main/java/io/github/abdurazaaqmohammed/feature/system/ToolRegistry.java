@@ -37,26 +37,36 @@ public final class ToolRegistry {
                     R.drawable.baseline_delete_24, R.string.cat_storage, "tools", true, false),
             new Definition("storagemanager", R.string.storage_manager, R.string.storage_subtitle,
                     R.drawable.archive_24px, R.string.cat_storage, null, false, false),
+            new Definition("archive_passwords", R.string.archive_passwords_tool_title,
+                    R.string.archive_passwords_tool_subtitle,
+                    R.drawable.lock_24px, R.string.cat_storage, "tools", false, false),
             new Definition("ftp_server", R.string.ftp_server, R.string.tool_ftp_subtitle,
+                    R.drawable.cloud_upload_24px, R.string.cat_network, "tools", true, false),
+            new Definition("http_server", R.string.http_file_server, R.string.http_file_server_subtitle,
+                    R.drawable.cloud_upload_24px, R.string.cat_network, "tools", true, false),
+            new Definition("lan_transfer", R.string.lan_transfer_title,
+                    R.string.lan_transfer_subtitle,
                     R.drawable.cloud_upload_24px, R.string.cat_network, "tools", true, false),
             new Definition("network_client", R.string.network_connections, R.string.tool_network_subtitle,
                     R.drawable.cloud_download_24px, R.string.cat_network, "tools", true, false),
             new Definition("wifi", R.string.wifi_manager, R.string.wifi_subtitle,
                     R.drawable.wifi_24px, R.string.cat_network, "plugins", false, false),
-            new Definition("adb", R.string.adb_browser, R.string.adb_browser_subtitle,
-                    R.drawable.terminal_24px, R.string.cat_network, null, false, false),
             new Definition("mcp_server", R.string.mcp_server, R.string.mcp_subtitle,
                     R.drawable.code_24px, R.string.cat_network, "plugins", true, false),
             new Definition("sqlite_editor", R.string.sqlite_viewer, R.string.tool_sqlite_subtitle,
                     R.drawable.ic_disk_drive_24px, R.string.cat_storage, "tools", false, false),
+            new Definition("native_re", R.string.native_re_title, R.string.native_re_subtitle,
+                    R.drawable.ic_inspect, R.string.cat_device, "tools", false, false),
             new Definition("partition_dumper", R.string.tool_partition_dumper, R.string.tool_partition_dumper_subtitle,
                     R.drawable.ic_disk_drive_24px, R.string.cat_device, "tools", false, false),
             new Definition("app_ops", R.string.app_ops, R.string.app_ops_subtitle,
                     R.drawable.ic_shield_24, R.string.cat_device, "tools", false, false),
             new Definition("set_edit", R.string.set_edit, R.string.set_edit_subtitle,
                     R.drawable.baseline_settings_24, R.string.cat_device, "tools", false, false),
+            new Definition("process_monitor", R.string.process_monitor_title, R.string.process_monitor_subtitle,
+                    R.drawable.ic_inspect, R.string.cat_device, "tools", false, false),
             new Definition("command_shell", R.string.command_shell, R.string.command_shell_subtitle,
-                    R.drawable.terminal_24px, R.string.cat_device, "plugins", true, false),
+                    R.drawable.terminal_24px, R.string.cat_device, "tools", true, false),
             new Definition("logcat", R.string.sidebar_logcat, R.string.logcat_subtitle,
                     R.drawable.terminal_24px, R.string.cat_device, "plugins", true, false),
             new Definition("layout", R.string.sidebar_layout_inspector, R.string.tool_layout_subtitle,
@@ -67,8 +77,18 @@ public final class ToolRegistry {
                     R.drawable.terminal_24px, R.string.cat_device, null, false, true),
             new Definition("color_picker", R.string.color_picker, R.string.tool_color_subtitle,
                     R.drawable.colorize_24px, R.string.cat_media, "plugins", true, false),
-            new Definition("free_style", R.string.free_style, R.string.tool_freestyle_subtitle,
-                    R.drawable.image_24px, R.string.cat_media, "plugins", false, false));
+            new Definition("file_crypto", R.string.file_crypto_title, R.string.file_crypto_subtitle,
+                    R.drawable.ic_shield_24, R.string.cat_storage, null, false, false),
+            new Definition("web_preview_studio", R.string.web_preview_studio_title, R.string.web_preview_studio_subtitle,
+                    R.drawable.ic_web_browser_code_24, R.string.cat_web_preview, "tools", true, false),
+            new Definition("web_live_reload", R.string.tool_web_live_reload_title, R.string.tool_web_live_reload_subtitle,
+                    R.drawable.ic_rotate_cw_24, R.string.cat_web_preview, "tools", false, false),
+            new Definition("web_responsive_inspector", R.string.tool_web_responsive_title, R.string.tool_web_responsive_subtitle,
+                    R.drawable.ic_web_devices_24, R.string.cat_web_preview, "tools", false, false),
+            new Definition("web_js_console", R.string.tool_web_console_title, R.string.tool_web_console_subtitle,
+                    R.drawable.terminal_24px, R.string.cat_web_preview, "tools", false, false),
+            new Definition("web_project_preview", R.string.tool_web_project_preview_title, R.string.tool_web_project_preview_subtitle,
+                    R.drawable.ic_web_layers_24, R.string.cat_web_preview, "tools", false, false));
 
     private ToolRegistry() {}
 
@@ -79,7 +99,25 @@ public final class ToolRegistry {
     }
 
     public static List<ToolItem> visibleTools(Context context) {
-        boolean root = PrivilegeManager.Root.isRootAvailable(context);
+        // Only probe su when the user already picked Root mode in Settings;
+        // listing tools must never trigger a first-launch root prompt.
+        return visibleTools(context, PrivilegeManager.Root.isRootMode(context)
+                && PrivilegeManager.Root.isRootAvailable(context));
+    }
+
+    /**
+     * Same visibility as {@link #visibleTools} without probing for root:
+     * root-only tools appear only once root has already been confirmed
+     * elsewhere. Catalog and picker surfaces that merely list shortcuts use
+     * this so opening them never execs {@code su} unsolicited — a su prompt
+     * can pause the foreground screen (see MainSettingsActivity drafts).
+     * Explicit tool surfaces keep using the probing {@link #visibleTools}.
+     */
+    public static List<ToolItem> visibleToolsCached(Context context) {
+        return visibleTools(context, PrivilegeManager.Root.isRootAvailableCached(context));
+    }
+
+    private static List<ToolItem> visibleTools(Context context, boolean root) {
         List<ToolItem> tools = new ArrayList<>();
         for (Definition definition : DEFINITIONS) {
             if (!definition.rootOnly || root) tools.add(definition.localize(context));
@@ -132,7 +170,8 @@ public final class ToolRegistry {
         String canonical = canonicalId(id);
         for (Definition definition : DEFINITIONS) {
             if (definition.id.equals(canonical)) {
-                return !definition.rootOnly || PrivilegeManager.Root.isRootAvailable(context);
+                return !definition.rootOnly || (PrivilegeManager.Root.isRootMode(context)
+                        && PrivilegeManager.Root.isRootAvailable(context));
             }
         }
         return false;
@@ -163,7 +202,8 @@ public final class ToolRegistry {
     }
 
     public static String[] categoriesInOrder(Context context) {
-        return new String[]{context.getString(R.string.cat_text), context.getString(R.string.cat_storage),
+        return new String[]{context.getString(R.string.cat_web_preview),
+                context.getString(R.string.cat_text), context.getString(R.string.cat_storage),
                 context.getString(R.string.cat_network), context.getString(R.string.cat_device),
                 context.getString(R.string.cat_media), context.getString(R.string.cat_math),
                 context.getString(R.string.cat_time), context.getString(R.string.cat_rand)};
@@ -171,6 +211,7 @@ public final class ToolRegistry {
 
     public static String localizeCategory(Context context, String category) {
         int resource = switch (category) {
+            case "Web Preview Studio" -> R.string.cat_web_preview;
             case "Text & Security" -> R.string.cat_text;
             case "Storage & Apps" -> R.string.cat_storage;
             case "Wi-Fi & Network" -> R.string.cat_network;

@@ -2,7 +2,10 @@ package io.github.abdurazaaqmohammed.ui.main;
 
 import io.github.abdurazaaqmohammed.privilege.api.PrivilegeManager;
 
+import io.github.abdurazaaqmohammed.ui.common.ArchivePasswordPrompt;
 import io.github.abdurazaaqmohammed.ui.common.util.DialogUtil;
+import io.github.abdurazaaqmohammed.ui.common.util.DeadManWarningDialog;
+import io.github.abdurazaaqmohammed.privilege.api.DeadManProtectionManager;
 import io.github.abdurazaaqmohammed.util.misc.ErrorUtil;
 import io.github.abdurazaaqmohammed.feature.apk.SignWrapper;
 import io.github.abdurazaaqmohammed.data.prefs.UiPrefs;
@@ -10,8 +13,6 @@ import io.github.abdurazaaqmohammed.data.prefs.UiPrefs;
 import io.github.abdurazaaqmohammed.util.io.RecycleBin;
 
 import android.content.SharedPreferences;
-import android.text.Editable;
-import android.text.InputType;
 import android.text.TextUtils;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -25,8 +26,6 @@ import androidx.appcompat.app.AlertDialog;
 import androidx.preference.PreferenceManager;
 import androidx.recyclerview.widget.RecyclerView;
 
-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
-import com.google.android.material.textfield.TextInputEditText;
 import com.reandroid.apkeditor.Util;
 
 import java.util.Locale;
@@ -36,6 +35,7 @@ import net.lingala.zip4j.model.FileHeader;
 import net.lingala.zip4j.model.ZipParameters;
 import net.lingala.zip4j.model.enums.CompressionLevel;
 import net.lingala.zip4j.model.enums.CompressionMethod;
+import net.lingala.zip4j.model.enums.EncryptionMethod;
 
 import org.apache.commons.io.FilenameUtils;
 
@@ -65,6 +65,7 @@ import io.github.abdurazaaqmohammed.feature.ftp.FTPFileWrapper;
 import io.github.abdurazaaqmohammed.domain.files.ZipEntryInfo;
 import io.github.abdurazaaqmohammed.util.archive.ArchiveUtil;
 import io.github.abdurazaaqmohammed.util.archive.ArchiveBrowseUtil;
+import io.github.abdurazaaqmohammed.util.archive.ArchiveEntryCreation;
 import io.github.abdurazaaqmohammed.util.io.DestSizePoller;
 import io.github.abdurazaaqmohammed.util.io.FileUtils;
 import io.github.abdurazaaqmohammed.util.io.ProgressManager;
@@ -361,8 +362,16 @@ public class FileOperationsHelper {
 
             @Override
             public void onProgress(int filesDone, long bytesDone) {
+                onProgress(filesDone, bytesDone, null);
+            }
+
+            @Override
+            public void onProgress(int filesDone, long bytesDone, String currentItem) {
                 if (totalFiles > 0) pm.setProgress(Math.min(fileOffset + filesDone, totalFiles), totalFiles);
                 if (totalBytes > 0) pm.setBytes(Math.min(byteOffset + bytesDone, totalBytes), totalBytes);
+                if (currentItem != null && !currentItem.isEmpty()) {
+                    pm.setFile(new File(currentItem));
+                }
                 if (ops == null || ops.isEmpty()) return;
                 int show = 0;
                 long boundary = Math.max(1, ops.get(0).files);
@@ -374,7 +383,9 @@ public class FileOperationsHelper {
                 current = show;
                 CopyOp op = ops.get(show);
                 pm.setPaths(op.src, op.dest);
-                pm.setFile(new File(op.dest));
+                if (currentItem == null || currentItem.isEmpty()) {
+                    pm.setFile(new File(op.dest));
+                }
                 if (poller != null) {
                     long before = 0L;
                     for (int i = 0; i < show; i++) before += Math.max(0L, ops.get(i).bytes);
@@ -495,22 +506,53 @@ public class FileOperationsHelper {
         });
     }
 
+    private static List<String> collectPlanTargets(Map<Object, File> plan, boolean includeSources) {
+        List<String> targets = new ArrayList<>();
+        for (Map.Entry<Object, File> entry : plan.entrySet()) {
+            File destination = entry.getValue();
+            if (destination == null) continue;
+            if (entry.getKey() instanceof File source
+                    && io.github.abdurazaaqmohammed.util.io.RenameHelper.sameFile(source, destination)) continue;
+            if (includeSources && entry.getKey() instanceof File src) {
+                targets.add(src.getAbsolutePath());
+            }
+            targets.add(destination.getAbsolutePath());
+        }
+        return targets;
+    }
+
+    private boolean confirmMoveSources(List<Object> items) {
+        List<String> targets = new ArrayList<>();
+        for (Object item : items) {
+            if (item instanceof File source && !(source instanceof SafFile) && !(source instanceof RemoteFile)) {
+                targets.add(source.getAbsolutePath());
+            }
+        }
+        return DeadManWarningDialog.awaitConfirmFileOp(context,
+                DeadManProtectionManager.OperationType.RENAME_OR_MOVE, targets,
+                PrivilegeManager.Files.fileOpsOn(context));
+    }
+
     private boolean moveToDestination(List<Object> items) throws IOException {
         return moveToDestination(items, adapter.pane1 ? context.pane2Folder : context.pane1Folder);
     }
 
     private boolean moveToDestination(List<Object> items, File destinationFolder) throws IOException {
         if (destinationFolder instanceof RemoteFile remote) {
+            if (!confirmMoveSources(items)) return true;
             context.getNetwork().transferInto(items, remote, true, transferListener());
             return true;
         }
+        if (items.stream().anyMatch(item -> item instanceof SafFile) && !confirmMoveSources(items)) return true;
         if (transferFromSafPane(items, true)) return true;
         RecyclerView.Adapter rvAdapter = ((RecyclerView) context.findViewById(adapter.pane1 ? R.id.listViewPane2 : R.id.listViewPane1)).getAdapter();
         if (rvAdapter instanceof FtpFilesArrayAdapter) {
+            if (!confirmMoveSources(items)) return true;
             ((FtpFilesArrayAdapter) rvAdapter).uploadFiles(items);
             return true;
         }
         if (destinationFolder instanceof SafFile) {
+            if (!confirmMoveSources(items)) return true;
             return transferIntoSafPane(items, destinationFolder, true);
         }
         MainFilesArrayAdapter otherPaneAdapter = (MainFilesArrayAdapter) rvAdapter;
@@ -521,6 +563,7 @@ public class FileOperationsHelper {
             return true;
         }
         if (destIsZip) {
+            if (!confirmMoveSources(items)) return true;
             if (!copyToZip(items, destinationFolder, otherPaneAdapter.currentZipPath)) return false;
             for (Object item : items) {
                 if (item instanceof File) ((File) item).delete();
@@ -540,6 +583,11 @@ public class FileOperationsHelper {
         // so plan the destinations up front exactly like copyToRegularFolder does.
         Map<Object, File> plan = planMoves(items, destinationFolder, useElevated);
         if (plan == null) return true;
+        if (!DeadManWarningDialog.awaitConfirmFileOp(context,
+                DeadManProtectionManager.OperationType.RENAME_OR_MOVE,
+                collectPlanTargets(plan, true), useElevated)) {
+            return true;
+        }
 
         Set<Object> batchDone = new HashSet<>();
 
@@ -604,7 +652,11 @@ public class FileOperationsHelper {
                 opFiles += im.files;
             }
             if (!ops.isEmpty()) {
-                DestSizePoller poller = newPoller(totalBytes);
+                PrivilegeManager.Backend moveBackend = PrivilegeManager.Files.active(context);
+                boolean mpioHandlesMove = moveBackend == PrivilegeManager.Backend.ROOT
+                        || (moveBackend == PrivilegeManager.Backend.SHIZUKU
+                            && PrivilegeManager.Native.hasNativeBinary(context));
+                DestSizePoller poller = mpioHandlesMove ? null : newPoller(totalBytes);
                 try {
                     if (listener != null) {
                         listener.onFile(new File(ops.get(0).src), new File(ops.get(0).dest));
@@ -1091,6 +1143,11 @@ public class FileOperationsHelper {
         boolean shellBatch = !useElevated && PrivilegeManager.Files.shellCopyOn(context);
         Map<Object, File> plan = planCopies(items, destinationFolder, useElevated || shellBatch);
         if (plan == null) return true;
+        if (!DeadManWarningDialog.awaitConfirmFileOp(context,
+                DeadManProtectionManager.OperationType.WRITE_OR_MODIFY,
+                collectPlanTargets(plan, false), useElevated || shellBatch)) {
+            return true;
+        }
 
         int done = 0;
         final MeasureInfo info = measureInfo(items);
@@ -1120,11 +1177,14 @@ public class FileOperationsHelper {
                 opFiles += im.files;
             }
             if (!ops.isEmpty()) {
-                // mpio already reports every written chunk. Sampling a raw
+                // mpio already reports every disk-synced chunk. Sampling a raw
                 // /data/media copy through FUSE can return stale sizes and race
                 // those counters, making the bar jump backwards.
-                DestSizePoller poller = useElevated && PrivilegeManager.Files.active(context) == PrivilegeManager.Backend.ROOT
-                        ? null : newPoller(totalBytes);
+                PrivilegeManager.Backend copyBackend = PrivilegeManager.Files.active(context);
+                boolean mpioHandlesCopy = copyBackend == PrivilegeManager.Backend.ROOT
+                        || (copyBackend == PrivilegeManager.Backend.SHIZUKU
+                            && PrivilegeManager.Native.hasNativeBinary(context));
+                DestSizePoller poller = mpioHandlesCopy ? null : newPoller(totalBytes);
                 try {
                     if (listener != null) {
                         listener.onFile(new File(ops.get(0).src), new File(ops.get(0).dest));
@@ -1474,6 +1534,11 @@ public class FileOperationsHelper {
     }
 
     public boolean copyToZip(List items, File zipFile, String currentPath) throws IOException {
+        return copyToZip(items, zipFile, currentPath, !adapter.pane1, false);
+    }
+
+    private boolean copyToZip(List items, File zipFile, String currentPath,
+                              boolean destinationPane1, boolean createOnly) throws IOException {
         final boolean isApk = zipFile.getName().endsWith(".apk");
         final SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
         final CountDownLatch latch = new CountDownLatch(1);
@@ -1484,6 +1549,10 @@ public class FileOperationsHelper {
 
         dismissActiveProgress();
         context.handler.post(() -> {
+            if (context.isFinishing() || context.isDestroyed()) {
+                latch.countDown();
+                return;
+            }
             LinearLayout ll = (LinearLayout) LayoutInflater.from(context).inflate(R.layout.dialog_add_to_zip, null);
             ll.<TextView>findViewById(R.id.addToZipText).setText(context.rss.getString(R.string.confirm_add_to_zip_f, summarizeItems(items), zipFile.getName()));
 
@@ -1523,6 +1592,7 @@ public class FileOperationsHelper {
                         latch.countDown();
                     })
                     .setNegativeButton(android.R.string.cancel, (d, w) -> latch.countDown())
+                    .setOnDismissListener(d -> latch.countDown())
                     .create();
             dialogUtil.styleAlertDialog(dialog);
         });
@@ -1534,34 +1604,69 @@ public class FileOperationsHelper {
         }
         if (!proceed[0]) return false;
 
-        showActiveProgress(context.rss.getString(R.string.adding_to, summarizeItems(items), zipFile.getName()));
-
-        performAddToZip(items, zipFile, currentPath, compressionLevel[0], updateMode[0]);
-
-        if (isApk && autosign[0]) context.handler.post(() ->
-                SignWrapper.requireAuth(context, sw -> {
-                    activeProgress.setText(context.rss.getString(R.string.signing, zipFile.getName()));
-                    AppExecutors.io().execute(() -> {
+        // Authorize before editing so abandoning APK signing cancels creation
+        // without leaving an unsigned change in the original archive.
+        SignWrapper signer = isApk && autosign[0] ? requireZipSigner() : null;
+        try {
+            ArchivePasswordPrompt.runWithPassword(context, zipFile, true, this::dismissActiveProgress, password -> {
+                // Adding a new encrypted entry does not read old payloads.
+                // Verify first; otherwise even a wrong cached password can
+                // silently create an entry encrypted under a different key.
+                ArchiveBrowseUtil.verifyPassword(zipFile, password);
+                showActiveProgress(context.rss.getString(R.string.adding_to, summarizeItems(items), zipFile.getName()));
+                ArchiveEntryCreation.Edit edit = working -> {
+                    performAddToZip(items, working, currentPath, compressionLevel[0], updateMode[0], password, createOnly);
+                    if (signer != null) {
+                        activeProgress.setText(context.rss.getString(R.string.signing, zipFile.getName()));
                         try {
-                            sw.signApk(zipFile);
-                            dismissActiveProgress();
+                            signer.signApk(working);
                         } catch (Exception e) {
-                            dismissActiveProgress();
-                            new ErrorUtil(context).showError(e);
-                            return;
+                            throw new IOException("Could not sign " + zipFile.getName(), e);
                         }
-                        openZipFile(zipFile, currentPath);
-                        context.offerOuterUpdate(zipFile, adapter.pane1);
-                    });
-                }));
-        else {
-            openZipFile(zipFile, currentPath);
-            context.offerOuterUpdate(zipFile, adapter.pane1);
+                    }
+                };
+                if (createOnly) {
+                    ArchiveEntryCreation.commit(zipFile, UiPrefs.genBackup(context), transferControl(),
+                            FileUtils::backupCopy, edit);
+                } else edit.run(zipFile);
+                ArchiveBrowseUtil.invalidateCache(zipFile);
+                ArchiveBrowseUtil.putCachedPassword(zipFile, password);
+            });
+        } finally {
+            finishActiveProgress();
         }
+        context.handler.post(() -> {
+            context.loadZipFolderInPane(zipFile, currentPath == null ? "" : currentPath, destinationPane1, false);
+            context.offerOuterUpdate(zipFile, destinationPane1);
+        });
         return true;
     }
 
-    private void performAddToZip(List items, File zipFile, String currentPath, CompressionLevel compressionLevel, int updateMode) throws IOException {
+    private SignWrapper requireZipSigner() throws IOException {
+        SignWrapper[] signer = new SignWrapper[1];
+        CountDownLatch ready = new CountDownLatch(1);
+        context.handler.post(() -> {
+            if (context.isFinishing() || context.isDestroyed()) {
+                ready.countDown();
+                return;
+            }
+            SignWrapper.requireAuth(context, sw -> {
+                signer[0] = sw;
+                ready.countDown();
+            }, ready::countDown);
+        });
+        try {
+            ready.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TransferCancelledException();
+        }
+        if (signer[0] == null) throw new TransferCancelledException();
+        return signer[0];
+    }
+
+    private void performAddToZip(List items, File zipFile, String currentPath, CompressionLevel compressionLevel,
+                                  int updateMode, char[] destPassword, boolean createOnly) throws IOException {
         ZipParameters zipParameters = new ZipParameters();
         zipParameters.setCompressionLevel(compressionLevel);
         if (compressionLevel == CompressionLevel.NO_COMPRESSION)
@@ -1571,13 +1676,19 @@ public class FileOperationsHelper {
                 : currentPath.replace('\\', '/').replaceAll("/+$", "") + "/";
 
         File bak = new File(zipFile.getParent(), zipFile.getName() + ".bak");
-        if (UiPrefs.genBackup(context) && !bak.exists()) FileUtils.backupCopy(zipFile, bak);
+        if (!createOnly && UiPrefs.genBackup(context) && !bak.exists()) FileUtils.backupCopy(zipFile, bak);
         File tempFileDir = null;
         // Lets the dialog pause and stop the work while the archive is written.
         ZipTransferControl zipControl = null;
         // Charset applied so existing entry names decode exactly like the
         // names the user saw while browsing (legacy Chinese zips).
-        try (ZipFile sourceZip = ZipCompat.openZip(zipFile)) {
+        try (ZipFile sourceZip = ZipCompat.openZip(zipFile, destPassword)) {
+            if (destPassword != null && destPassword.length > 0) {
+                if (sourceZip.isEncrypted()) {
+                    zipParameters.setEncryptFiles(true);
+                    zipParameters.setEncryptionMethod(EncryptionMethod.AES);
+                }
+            }
             zipControl = ZipTransferControl.attach(sourceZip, transferControl());
             // Existing entries are keyed by the names the browser showed
             // (per-entry charset decode), so update/replace logic matches what
@@ -1591,6 +1702,13 @@ public class FileOperationsHelper {
                 String name = fh.getFileName().replace('\\', '/');
                 existingEntries.put(name, fh.getLastModifiedTime());
                 ourKeyByName.put(name, ZipCompat.offsetKey(fh.getDiskNumberStart(), fh.getOffsetLocalHeader()));
+            }
+            if (createOnly) {
+                for (Object item : items) {
+                    ArchiveEntryCreation.addStagedEntry(sourceZip, (File) item, currentPath,
+                            zipParameters, existingEntries.keySet());
+                }
+                return;
             }
             Map<String, String> zip4jNameByKey = new LinkedHashMap<>();
             for (FileHeader fh : sourceZip.getFileHeaders()) {
@@ -1616,62 +1734,58 @@ public class FileOperationsHelper {
                 tempFileDir = new File(context.getCacheDir(), UUID.randomUUID().toString());
                 tempFileDir.mkdirs();
                 int counter = 0;
-                ZipFile entrySource = null;
-                try {
-                List<FileHeader> sourceHeaders = new ArrayList<>();
+                Map<String, List<ArchiveBrowseUtil.RawEntry>> entriesByArchive = new HashMap<>();
                 for (Object itemObj : items) {
                     ZipEntryInfo zipEntry = (ZipEntryInfo) itemObj;
-                    if (zipEntry.getZipFile() == null || zipEntry.getFullPath() == null) continue;
-                    if ("..".equals(zipEntry.getName())) continue;
-                    // One handle for the whole batch: reopening the source
-                    // archive per selected entry was slow and pointless.
-                    // Charset applied so full paths match the browsed names;
-                    // for mixed-charset archives the header names are then
-                    // corrected from the per-entry decode via offsets, so
-                    // getFileHeader(fullPath) resolves legacy entries too.
-                    if (entrySource == null || !sameArchive(entrySource, zipEntry.getZipFile())) {
-                        if (entrySource != null) entrySource.close();
-                        entrySource = ZipCompat.openZip(zipEntry.getZipFile());
-                        ZipCompat.correctZip4jHeaderNames(entrySource, zipEntry.getZipFile());
-                        sourceHeaders = new ArrayList<>(entrySource.getFileHeaders());
-                    }
+                    File srcArchive = zipEntry.getZipFile();
                     String fullPath = zipEntry.getFullPath();
+                    if (srcArchive == null || fullPath == null || "..".equals(zipEntry.getName())) continue;
+                    String archiveKey = srcArchive.getAbsolutePath();
+                    List<ArchiveBrowseUtil.RawEntry> sourceEntries = entriesByArchive.get(archiveKey);
+                    if (sourceEntries == null) {
+                        sourceEntries = ArchiveBrowseUtil.listEntries(srcArchive);
+                        entriesByArchive.put(archiveKey, sourceEntries);
+                    }
+                    String dirPath = normalizeEntryPath(fullPath);
                     boolean isDir = zipEntry.isDirectory()
                             || fullPath.endsWith("/")
-                            // A folder row in the listing is synthesised from the
-                            // entries below it, so the archive itself often has no
-                            // header for it. Anything with children is a folder.
-                            || hasDescendant(sourceHeaders, normalizeEntryPath(fullPath));
+                            || hasRawDescendant(sourceEntries, dirPath);
                     if (isDir) {
-                        // A folder inside an archive must be walked entry by entry.
-                        // Adding only the directory stub produced an empty folder,
-                        // which read as "copy did nothing".
-                        String dirPath = normalizeEntryPath(fullPath);
                         if (dirPath.isEmpty()) continue;
                         String dirEntryName = targetDir + zipEntry.getName();
-                        boolean any = false;
-                        for (FileHeader child : sourceHeaders) {
+                        Map<String, File> batchTargets = new LinkedHashMap<>();
+                        List<Object[]> pendingBatchAdds = new ArrayList<>();
+                        for (ArchiveBrowseUtil.RawEntry child : sourceEntries) {
                             if (child.isDirectory()) continue;
-                            String childName = normalizeEntryPath(child.getFileName());
+                            String childName = normalizeEntryPath(child.path());
                             if (!childName.startsWith(dirPath + "/")) continue;
                             String entryName = dirEntryName + "/" + childName.substring(dirPath.length() + 1);
-                            if (!shouldAdd(entryName, child.getLastModifiedTime(), existingEntries, updateMode, toRemove))
+                            if (!shouldAdd(entryName, child.lastModified(), existingEntries, updateMode, toRemove))
                                 continue;
-                            namedAdds.add(new Object[]{stageZipEntry(entrySource, child, tempFileDir, counter++), entryName});
-                            any = true;
+                            File staged = new File(tempFileDir, "entry_" + (counter++));
+                            batchTargets.put(child.path(), staged);
+                            pendingBatchAdds.add(new Object[]{staged, entryName});
                         }
-                        if (!any) emptyFolders.add(dirEntryName);
+                        if (batchTargets.isEmpty()) {
+                            emptyFolders.add(dirEntryName);
+                        } else {
+                            ArchivePasswordPrompt.extractEntries(context, srcArchive, batchTargets, transferListener());
+                            namedAdds.addAll(pendingBatchAdds);
+                        }
                     } else {
-                        FileHeader fh = entrySource.getFileHeader(fullPath);
-                        if (fh == null) continue;
+                        long srcMtime = zipEntry.getLastModified();
+                        for (ArchiveBrowseUtil.RawEntry re : sourceEntries) {
+                            if (normalizeEntryPath(re.path()).equals(dirPath)) {
+                                srcMtime = re.lastModified();
+                                break;
+                            }
+                        }
                         String entryName = targetDir + zipEntry.getName();
-                        if (!shouldAdd(entryName, fh.getLastModifiedTime(), existingEntries, updateMode, toRemove))
-                            continue;
-                        namedAdds.add(new Object[]{stageZipEntry(entrySource, fh, tempFileDir, counter++), entryName});
+                        if (!shouldAdd(entryName, srcMtime, existingEntries, updateMode, toRemove)) continue;
+                        File staged = new File(tempFileDir, "entry_" + (counter++));
+                        ArchivePasswordPrompt.extractEntry(context, srcArchive, fullPath, staged);
+                        namedAdds.add(new Object[]{staged, entryName});
                     }
-                }
-                } finally {
-                    if (entrySource != null) entrySource.close();
                 }
             }
             if (!toRemove.isEmpty()) {
@@ -1709,20 +1823,12 @@ public class FileOperationsHelper {
         }
     }
 
-    private static boolean sameArchive(ZipFile open, File file) {
-        try {
-            return open.getFile() != null && open.getFile().equals(file);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
     /** True when at least one stored entry lives under {@code dirPath + "/"}. */
-    private static boolean hasDescendant(List<FileHeader> headers, String dirPath) {
+    private static boolean hasRawDescendant(List<ArchiveBrowseUtil.RawEntry> entries, String dirPath) {
         if (dirPath.isEmpty()) return false;
-        for (FileHeader fh : headers) {
-            if (fh.isDirectory()) continue;
-            if (normalizeEntryPath(fh.getFileName()).startsWith(dirPath + "/")) return true;
+        for (ArchiveBrowseUtil.RawEntry re : entries) {
+            if (re.isDirectory()) continue;
+            if (normalizeEntryPath(re.path()).startsWith(dirPath + "/")) return true;
         }
         return false;
     }
@@ -1732,15 +1838,6 @@ public class FileOperationsHelper {
         String name = entryPath.replace('\\', '/');
         while (name.endsWith("/")) name = name.substring(0, name.length() - 1);
         return name;
-    }
-
-    private static File stageZipEntry(ZipFile sourceZip, FileHeader fh, File tempFileDir, int index)
-            throws IOException {
-        File tempFile = new File(tempFileDir, "entry_" + index);
-        try (InputStream is = sourceZip.getInputStream(fh)) {
-            FileUtils.copyFile(is, tempFile);
-        }
-        return tempFile;
     }
 
     /** Keeps genuinely empty folders copied out of an archive visible in the target. */
@@ -1852,26 +1949,35 @@ public class FileOperationsHelper {
         // "docs/" does not land in destination/docs/.
         if (zipEntry.isDirectory()) {
             String prefix = zipEntryPath.endsWith("/") ? zipEntryPath : zipEntryPath + "/";
+            Map<String, File> targets = new LinkedHashMap<>();
             for (ArchiveBrowseUtil.RawEntry re : ArchiveBrowseUtil.listEntries(zipFile)) {
                 String name = re.path();
                 if (!name.startsWith(prefix) || re.isDirectory()) continue;
                 File target = new File(destinationFolder, entryName + "/" + name.substring(prefix.length()));
+                targets.put(name, target);
+            }
+            if (targets.isEmpty()) {
+                //noinspection ResultOfMethodCallIgnored
+                new File(destinationFolder, entryName).mkdirs();
+                return;
+            }
+            ArchivePasswordPrompt.runWithPassword(context, zipFile, true, null, pw -> {
+                for (File target : targets.values()) {
+                    if (target.exists()) {
+                        RecycleBin.moveToBin(context, target, "overwrite");
+                    }
+                }
+                ArchiveBrowseUtil.extractEntries(zipFile, targets, pw, transferListener());
+            });
+        } else {
+            File target = new File(destinationFolder, entryName);
+            ArchivePasswordPrompt.runWithPassword(context, zipFile, true, null, pw -> {
                 if (target.exists()) {
                     RecycleBin.moveToBin(context, target, "overwrite");
                 }
-                ArchiveBrowseUtil.extractEntry(zipFile, name, target);
-            }
-        } else {
-            File target = new File(destinationFolder, entryName);
-            if (target.exists()) {
-                RecycleBin.moveToBin(context, target, "overwrite");
-            }
-            ArchiveBrowseUtil.extractEntry(zipFile, zipEntryPath, target);
+                ArchiveBrowseUtil.extractEntry(zipFile, zipEntryPath, target, pw);
+            });
         }
-    }
-
-    private void openZipFile(File zipFile, String path) {
-        context.loadZipFolderInPane(zipFile, path != null ? path : "", !adapter.pane1, false);
     }
 
     public void deleteZipEntry(ZipEntryInfo... entryToDelete) throws IOException {
@@ -1884,7 +1990,7 @@ public class FileOperationsHelper {
         // local-header offset ties the two views together without trusting
         // either spelling.
         List<String> toDelete = new ArrayList<>();
-        try (ZipFile zf = ZipCompat.openZip(f)) {
+        try (ZipFile zf = ZipCompat.openZip(f, ArchiveBrowseUtil.getCachedPassword(f))) {
             Map<String, String> zip4jNamesByKey = new HashMap<>();
             for (FileHeader fh : zf.getFileHeaders()) {
                 zip4jNamesByKey.put(ZipCompat.offsetKey(fh.getDiskNumberStart(), fh.getOffsetLocalHeader()),
@@ -1908,6 +2014,49 @@ public class FileOperationsHelper {
             zf.removeFiles(toDelete);
         }
         context.loadZipFolderInPane(f, adapter.currentZipPath, adapter.pane1, false);
+    }
+
+    /**
+     * Creates an empty file or folder inside the zip-family archive the pane is
+     * browsing. Existing names are never overwritten: a numeric suffix is
+     * appended when the requested name is taken. The pane reloads after the
+     * write so the new entry appears in place.
+     */
+    public void createArchiveEntry(String rawName, boolean directory) {
+        final File zipFile = adapter.getUpZipFile();
+        final String currentPath = adapter.currentZipPath == null ? "" : adapter.currentZipPath;
+        final String requested = rawName == null ? "" : rawName.trim();
+        if (zipFile == null || !zipFile.isFile() || !ArchiveBrowseUtil.isZipLike(zipFile)) {
+            Extensions.showMessage(context, R.string.archive_not_editable);
+            return;
+        }
+        if (requested.isEmpty() || ".".equals(requested) || "..".equals(requested)
+                || requested.contains("/") || requested.contains("\\") || requested.contains("\0")) {
+            Extensions.showMessage(context, R.string.invalid_file_path);
+            return;
+        }
+        AppExecutors.io().execute(() -> {
+            File stage = new File(context.getCacheDir(), "archive_create_" + UUID.randomUUID());
+            try {
+                List<String> existing = new ArrayList<>();
+                for (FileHeader header : ZipCompat.listHeaders(zipFile)) existing.add(header.getFileName());
+                String name = ArchiveEntryCreation.unusedName(existing, currentPath, requested);
+                if (!stage.mkdirs()) throw new IOException("Could not create staging folder");
+                File empty = new File(stage, name);
+                if (!(directory ? empty.mkdir() : empty.createNewFile())) {
+                    throw new IOException("Could not stage the new entry");
+                }
+                // Use the same add/compression/password/backup/APK signing and
+                // outer-archive writeback path as adding an existing file.
+                copyToZip(List.of(empty), zipFile, currentPath, adapter.pane1, true);
+            } catch (Exception e) {
+                if (!TransferCancelledException.isCancellation(e)) {
+                    context.handler.post(() -> new ErrorUtil(context).showError(e));
+                }
+            } finally {
+                Util.deleteDir(stage);
+            }
+        });
     }
 
     public void extractArchive(File archive) {
@@ -1934,29 +2083,34 @@ public class FileOperationsHelper {
         File destDir = FileUtils.getUnusedFile(new File(realDestParent, folderName));
         AppExecutors.io().execute(() -> {
             char[] password = null;
+            File staged = null;
+            ProgressManager pm = null;
             try {
-                // Ask for a password BEFORE showing any progress UI, so
-                // cancelling the prompt means nothing was ever started.
-                boolean encrypted = PrivilegeManager.Staging.needsStaging(context, archive)
-                        ? ArchiveUtil.needsPassword(PrivilegeManager.Staging.stageForRead(context, archive.getAbsolutePath()))
-                        : ArchiveUtil.needsPassword(archive);
-                if (encrypted) {
-                    password = promptForPassword(false);
-                    if (password == null) return;
-                }
-                destDir.mkdirs();
-                // Root-only archives are unreadable to zip4j/tar readers:
-                // stage a copy into cache first (binary-safe). Staging happens
-                // before measuring so the totals describe the file we will
-                // actually read.
+                // Stage root/SAF archives once so both password probing and
+                // extraction share the same readable copy without leaking duplicates.
                 File readable = archive;
-                File staged = null;
                 if (PrivilegeManager.Staging.needsStaging(context, archive)) {
                     staged = PrivilegeManager.Staging.stageForRead(
                             context, archive.getAbsolutePath());
                     readable = staged;
                 }
-                ProgressManager pm = new ProgressManager(context, false);
+                // Ask for a password BEFORE showing any progress UI, so
+                // cancelling the prompt means nothing was ever started.
+                boolean encrypted = ArchiveUtil.needsPassword(readable);
+                if (encrypted) {
+                    char[] cached = ArchiveBrowseUtil.getCachedPassword(archive);
+                    if (cached != null && cached.length > 0) {
+                        password = cached;
+                    } else {
+                        password = ArchivePasswordPrompt.prompt(context, false);
+                        if (password == null) return;
+                    }
+                }
+                if (!destDir.isDirectory() && !destDir.mkdirs() && !destIsSaf
+                        && PrivilegeManager.Files.needsElevated(context, destDir.getAbsolutePath())) {
+                    PrivilegeManager.Files.mkdir(context, destDir.getAbsolutePath(), true);
+                }
+                pm = new ProgressManager(context, false);
                 pm.showCount(true);
                 pm.setControllable(true);
                 int totalEntries = archiveEntryCount(readable);
@@ -1969,41 +2123,37 @@ public class FileOperationsHelper {
                 pm.setText(context.rss.getString(R.string.extracting_to_folder, destDir.getName()));
                 pm.show();
                 FileUtils.TransferListener listener = pm.listener();
-                try {
-                    boolean keepTime = PreferenceManager.getDefaultSharedPreferences(context).getBoolean("preserve_mtime", true);
-                    while (true) {
-                        try {
-                            ArchiveUtil.extract(readable, destDir, keepTime, password, listener);
-                            break;
-                        } catch (Exception e) {
-                            // Missing or wrong password: prompt and retry until it
-                            // succeeds or the user cancels. On a retry the previous
-                            // password was wrong - say so.
-                            if (!ArchiveUtil.isPasswordError(e)) throw e;
-                            password = promptForPassword(password != null);
-                            if (password == null) {
-                                pm.dismiss();
-                                return;
-                            }
-                            // A retry restarts the byte count from zero.
-                            pm.setBytes(0L, totalBytes);
+                boolean keepTime = PreferenceManager.getDefaultSharedPreferences(context).getBoolean("preserve_mtime", true);
+                while (true) {
+                    try {
+                        ArchiveUtil.extract(readable, destDir, keepTime, password, listener);
+                        if (password != null && password.length > 0) {
+                            ArchiveBrowseUtil.putCachedPassword(archive, password);
                         }
-                    }
-                    if (destIsSaf) {
-                        File[] kids = destDir.listFiles();
-                        if (kids != null) {
-                            for (File kid : kids) SafFs.copyFromRecursive(kid, safDest, null);
+                        break;
+                    } catch (Exception e) {
+                        // Missing or wrong password: prompt and retry until it
+                        // succeeds or the user cancels. On a retry the previous
+                        // password was wrong - say so.
+                        if (!ArchiveUtil.isPasswordError(e)) throw e;
+                        password = ArchivePasswordPrompt.prompt(context, password != null);
+                        if (password == null) {
+                            FileUtils.deleteTree(destDir, null);
+                            return;
                         }
-                        FileUtils.deleteTree(destDir, null);
-                    }
-                    pm.setProgress(totalEntries, totalEntries);
-                    pm.setBytes(totalBytes, totalBytes);
-                } finally {
-                    if (staged != null) {
-                        //noinspection ResultOfMethodCallIgnored
-                        staged.delete();
+                        // A retry restarts the byte count from zero.
+                        pm.setBytes(0L, totalBytes);
                     }
                 }
+                if (destIsSaf) {
+                    File[] kids = destDir.listFiles();
+                    if (kids != null) {
+                        for (File kid : kids) SafFs.copyFromRecursive(kid, safDest, null);
+                    }
+                    FileUtils.deleteTree(destDir, null);
+                }
+                pm.setProgress(totalEntries, totalEntries);
+                pm.setBytes(totalBytes, totalBytes);
                 pm.dismiss();
                 if (destIsSaf) {
                     context.handler.post(() -> context.loadFolderInPane(safDest, adapter.pane1, false));
@@ -2011,6 +2161,7 @@ public class FileOperationsHelper {
                     context.handler.post(() -> context.highlightAndFocusItem(adapter.pane1, destDir.getName()));
                 }
             } catch (Exception e) {
+                if (pm != null) pm.dismiss();
                 // A cancelled extraction leaves a half-written tree behind, so
                 // it is removed: the user asked to stop, not to keep a mess.
                 FileUtils.deleteTree(destDir, null);
@@ -2019,6 +2170,12 @@ public class FileOperationsHelper {
                     context.handler.post(context::reloadCurrentFolder);
                 } else {
                     context.handler.post(() -> new ErrorUtil(context).showError(e));
+                }
+            } finally {
+                if (pm != null) pm.dismiss();
+                if (staged != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    staged.delete();
                 }
             }
         });
@@ -2061,34 +2218,6 @@ public class FileOperationsHelper {
         } catch (Exception e) {
             return 0L;
         }
-    }
-
-    /** Shown on the background thread; blocks until dismissed. Null = cancel. */
-    private char[] promptForPassword(boolean wrongRetry) {
-        final char[][] result = new char[1][];
-        final CountDownLatch latch = new CountDownLatch(1);
-        context.handler.post(() -> {
-            TextInputEditText input = new TextInputEditText(context);
-            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            if (wrongRetry) input.setHint(R.string.wrong_unzip_password);
-            new MaterialAlertDialogBuilder(context)
-                    .setTitle(R.string.password)
-                    .setView(input)
-                    .setPositiveButton(android.R.string.ok, (d, w) -> result[0] = passwordOf(input))
-                    .setNegativeButton(android.R.string.cancel, (d, w) -> result[0] = null)
-                    .setOnDismissListener(d -> latch.countDown())
-                    .show();
-        });
-        try {
-            latch.await();
-        } catch (InterruptedException ignored) {
-        }
-        return result[0];
-    }
-
-    private static char[] passwordOf(TextInputEditText input) {
-        Editable text = input.getText();
-        return text == null ? new char[0] : text.toString().toCharArray();
     }
 
 }

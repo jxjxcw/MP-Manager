@@ -3,7 +3,12 @@ package io.github.abdurazaaqmohammed.ui.main;
 import io.github.abdurazaaqmohammed.feature.system.SystemImageEngine;
 import io.github.abdurazaaqmohammed.privilege.api.ShellSession;
 
+import io.github.abdurazaaqmohammed.ui.common.base.BaseDialog;
+import io.github.abdurazaaqmohammed.ui.common.components.MpFields;
+import io.github.abdurazaaqmohammed.ui.common.util.AppFont;
 import io.github.abdurazaaqmohammed.ui.common.util.DialogUtil;
+import io.github.abdurazaaqmohammed.ui.common.util.DeadManWarningDialog;
+import io.github.abdurazaaqmohammed.privilege.api.DeadManProtectionManager;
 import io.github.abdurazaaqmohammed.util.misc.ErrorUtil;
 import io.github.abdurazaaqmohammed.ui.common.util.KeyboardUtil;
 import io.github.abdurazaaqmohammed.data.prefs.UiPrefs;
@@ -12,6 +17,8 @@ import io.github.abdurazaaqmohammed.util.archive.ArchiveBrowseUtil;
 
 import android.app.DatePickerDialog;
 import android.app.TimePickerDialog;
+import android.content.Context;
+import android.content.DialogInterface;
 import android.media.MediaScannerConnection;
 import android.os.Build;
 import android.text.InputType;
@@ -40,6 +47,7 @@ import io.github.abdurazaaqmohammed.privilege.internal.ShizukuFile;
 import io.github.abdurazaaqmohammed.privilege.api.PrivilegeManager;
 import io.github.codehasan.colorpicker.extensions.Extensions;
 import com.google.android.material.color.MaterialColors;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.textfield.TextInputLayout;
 
 import org.apache.commons.io.FilenameUtils;
@@ -64,14 +72,17 @@ import java.util.Set;
 import io.github.abdurazaaqmohammed.ui.main.MainActivity;
 import io.github.abdurazaaqmohammed.MPManager.R;
 import io.github.abdurazaaqmohammed.domain.files.ZipEntryInfo;
-import io.github.abdurazaaqmohammed.ui.UiFields;
 import io.github.abdurazaaqmohammed.data.prefs.DirSizeCache;
+import io.github.abdurazaaqmohammed.feature.files.network.RemoteFile;
+import io.github.abdurazaaqmohammed.feature.ftp.FTPFileWrapper;
 import io.github.abdurazaaqmohammed.util.io.CopyUtil;
 import io.github.abdurazaaqmohammed.util.text.FileSize;
 import io.github.abdurazaaqmohammed.util.io.FileUtils;
+import io.github.abdurazaaqmohammed.util.io.PathGuards;
 import io.github.abdurazaaqmohammed.util.text.MimeUtil;
 import io.github.abdurazaaqmohammed.util.io.RenameHelper;
 import io.github.abdurazaaqmohammed.util.io.SafFile;
+import io.github.abdurazaaqmohammed.util.io.SafFs;
 import io.github.abdurazaaqmohammed.util.io.DirectoryStats;
 import io.github.abdurazaaqmohammed.util.io.FileTreeStats;
 import io.github.abdurazaaqmohammed.util.io.TransferControl;
@@ -120,28 +131,10 @@ public class FilePropertiesDialog {
 
         String ext = '.' + FilenameUtils.getExtension(fileName).toLowerCase();
         boolean isImage = !isInZip && !multi && file != null && file.isFile() && FileUtils.matchExt(ext, FileUtils.IMAGE_EXTS);
-        boolean hasIcon = false;
-        if (isImage) {
-            Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath());
-            if (bmp != null) {
-                propIcon.setImageBitmap(Bitmap.createScaledBitmap(bmp, dp(48), dp(48), true));
-                propIcon.setColorFilter(null);
-                hasIcon = true;
-            }
-        }
-        if (!hasIcon) {
-            propIcon.setColorFilter(null);
-            propIcon.setImageDrawable(FileIconSpec.forPath(fileName, isFolder, context.theme).drawable(context));
-            propIcon.setBackground(null);
-            propIcon.setPadding(0, 0, 0, 0);
-        } else {
-            GradientDrawable iconBg = new GradientDrawable();
-            iconBg.setShape(GradientDrawable.OVAL);
-            iconBg.setColor(MaterialColors.getColor(context, com.google.android.material.R.attr.colorPrimaryContainer, Color.GRAY));
-            propIcon.setBackground(iconBg);
-            int iconPad = dp(10);
-            propIcon.setPadding(iconPad, iconPad, iconPad, iconPad);
-        }
+        propIcon.setColorFilter(null);
+        propIcon.setImageDrawable(FileIconSpec.forPath(fileName, isFolder, context.theme).drawable(context));
+        propIcon.setBackground(null);
+        propIcon.setPadding(0, 0, 0, 0);
 
         final TextView[] nameHolder = new TextView[1];
         final AlertDialog[] selfDialog = new AlertDialog[1];
@@ -157,21 +150,10 @@ public class FilePropertiesDialog {
             if (!parentPath.endsWith("/")) parentPath += "/";
             addPropertyRow(propRows, context.getString(R.string.parent), parentPath);
         }
-        if (!isInZip && !multi && file != null) {
-            String symTarget = getSymlinkTarget(file);
-            if (symTarget != null) {
-                final TextView[] symHolder = new TextView[1];
-                symHolder[0] = addPropertyRow(propRows, "Symlink", symTarget,
-                        R.drawable.edit_24px,
-                        v -> {
-                            if (selfDialog[0] != null) {
-                                try { selfDialog[0].dismiss(); } catch (Exception ignored) {}
-                            }
-                            navigateToSymlinkTarget(symTarget, file);
-                        },
-                        v -> showEditSymlinkDialog(file, symHolder[0]));
-            }
-        }
+        final LinearLayout symSlot = new LinearLayout(context);
+        symSlot.setOrientation(LinearLayout.VERTICAL);
+        symSlot.setVisibility(View.GONE);
+        propRows.addView(symSlot);
 
         long size = 0;
         if (multi) {
@@ -266,8 +248,6 @@ public class FilePropertiesDialog {
 
             if (hasAnyImages) {
                 final TextView[] dateTakenHolder = new TextView[1];
-                String dateTakenDisplay = "—";
-                String fullDateTaken = null;
                 File sampleImg = null;
                 for (File sf : selectedFilesList) {
                     if (sf.isFile() && FileUtils.matchExt('.' + FilenameUtils.getExtension(sf.getName()).toLowerCase(), FileUtils.IMAGE_EXTS)) {
@@ -275,29 +255,42 @@ public class FilePropertiesDialog {
                         break;
                     }
                 }
-                if (sampleImg != null) {
-                    try {
-                        String samplePath = resolveAccessiblePath(sampleImg.getAbsolutePath());
-                        ExifInterface exif = new ExifInterface(samplePath);
-                        String dtOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
-                        if (!TextUtils.isEmpty(dtOriginal)) {
-                            long millis = parseExifDate(dtOriginal);
-                            if (millis > 0) {
-                                dateTakenDisplay = UiPrefs.formatDate(context, millis);
-                                fullDateTaken = formatFullTimestamp(millis);
-                            } else {
-                                dateTakenDisplay = dtOriginal;
-                                fullDateTaken = dtOriginal;
-                            }
-                        }
-                    } catch (Exception ignored) {}
-                }
                 final TextView dateTakenView = addPropertyRow(propRows, context.getString(R.string.date_taken),
-                        dateTakenDisplay,
+                        "—",
                         R.drawable.edit_24px,
                         v -> showEditDateTakenDialog(selectedFilesList, dateTakenHolder[0]));
-                if (fullDateTaken != null) dateTakenView.setTag(fullDateTaken);
                 dateTakenHolder[0] = dateTakenView;
+                if (sampleImg != null) {
+                    final File finalSampleImg = sampleImg;
+                    AppExecutors.io().execute(() -> {
+                        if (statsControl.isCancelled()) return;
+                        String dtDisplay = null;
+                        String fullDt = null;
+                        try {
+                            String samplePath = resolveAccessiblePath(finalSampleImg.getAbsolutePath());
+                            ExifInterface exif = new ExifInterface(samplePath);
+                            String dtOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
+                            if (!TextUtils.isEmpty(dtOriginal)) {
+                                long millis = parseExifDate(dtOriginal);
+                                if (millis > 0) {
+                                    dtDisplay = UiPrefs.formatDate(context, millis);
+                                    fullDt = formatFullTimestamp(millis);
+                                } else {
+                                    dtDisplay = dtOriginal;
+                                    fullDt = dtOriginal;
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                        if (dtDisplay == null) return;
+                        final String finalDisplay = dtDisplay;
+                        final String finalFull = fullDt;
+                        AppExecutors.runOnUiIfAlive(context, () -> {
+                            if (statsControl.isCancelled()) return;
+                            dateTakenView.setText(finalDisplay);
+                            if (finalFull != null) dateTakenView.setTag(finalFull);
+                        });
+                    });
+                }
             }
 
             boolean hasDirectories = false;
@@ -374,14 +367,14 @@ public class FilePropertiesDialog {
             }
         }
 
-        boolean canEditPerms = !isInZip && !multi
-                && PrivilegeManager.Root.isRootFileOpsEnabled(context)
-                && PrivilegeManager.Root.isRootAvailable(context);
+        final boolean rootFileOpsEnabled = !isInZip && !multi
+                && PrivilegeManager.Root.isRootFileOpsEnabled(context);
+        final boolean[] canEditPerms = { rootFileOpsEnabled && PrivilegeManager.Root.isRootAvailableCached(context) };
 
         if (!isInZip && !multi && file != null) {
             final TextView[] permViewHolder = new TextView[1];
             View.OnClickListener openPermsAction = v -> {
-                if (canEditPerms) {
+                if (canEditPerms[0]) {
                     showPermissionsDialog(file, permViewHolder[0]);
                 } else {
                     Extensions.showMessage(context, R.string.storage_root_needed);
@@ -395,7 +388,7 @@ public class FilePropertiesDialog {
 
             final TextView[] ownerViewHolder = new TextView[1];
             View.OnClickListener openOwnerAction = v -> {
-                if (canEditPerms) {
+                if (canEditPerms[0]) {
                     showOwnerDialog(file, ownerViewHolder[0]);
                 } else {
                     Extensions.showMessage(context, R.string.storage_root_needed);
@@ -406,11 +399,65 @@ public class FilePropertiesDialog {
             ownerViewHolder[0] = ownerView;
             ownerView.setTypeface(Typeface.MONOSPACE);
 
+            final int thumbSizePx = dp(48);
             AppExecutors.io().execute(() -> {
+                if (statsControl.isCancelled()) return;
+                if (isImage) {
+                    try {
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inJustDecodeBounds = true;
+                        BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+                        int sample = 1;
+                        while (opts.outWidth / (sample * 2) >= thumbSizePx && opts.outHeight / (sample * 2) >= thumbSizePx) {
+                            sample *= 2;
+                        }
+                        opts.inJustDecodeBounds = false;
+                        opts.inSampleSize = sample;
+                        Bitmap raw = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+                        if (raw != null) {
+                            Bitmap thumb = Bitmap.createScaledBitmap(raw, thumbSizePx, thumbSizePx, true);
+                            if (thumb != raw) raw.recycle();
+                            AppExecutors.runOnUiIfAlive(context, () -> {
+                                if (statsControl.isCancelled()) return;
+                                propIcon.setImageBitmap(thumb);
+                                propIcon.setColorFilter(null);
+                                GradientDrawable iconBg = new GradientDrawable();
+                                iconBg.setShape(GradientDrawable.OVAL);
+                                iconBg.setColor(MaterialColors.getColor(context, com.google.android.material.R.attr.colorPrimaryContainer, Color.GRAY));
+                                propIcon.setBackground(iconBg);
+                                int iconPad = dp(10);
+                                propIcon.setPadding(iconPad, iconPad, iconPad, iconPad);
+                            });
+                        }
+                    } catch (Exception ignored) {}
+                }
+
+                String symTarget = getSymlinkTarget(file);
+                if (symTarget != null && !statsControl.isCancelled()) {
+                    AppExecutors.runOnUiIfAlive(context, () -> {
+                        if (statsControl.isCancelled()) return;
+                        symSlot.removeAllViews();
+                        symSlot.setVisibility(View.VISIBLE);
+                        final TextView[] symHolder = new TextView[1];
+                        symHolder[0] = addPropertyRow(symSlot, "Symlink", symTarget,
+                                R.drawable.edit_24px,
+                                v -> {
+                                    if (selfDialog[0] != null) {
+                                        try { selfDialog[0].dismiss(); } catch (Exception ignored) {}
+                                    }
+                                    navigateToSymlinkTarget(symTarget, file);
+                                },
+                                v -> showEditSymlinkDialog(file, symHolder[0]));
+                    });
+                }
+
+                boolean rootReady = rootFileOpsEnabled && PrivilegeManager.Root.isRootAvailable(context);
+                canEditPerms[0] = rootReady;
+
                 String symbolic = null;
                 String numeric = null;
                 String ownerStr = null;
-                if (canEditPerms) {
+                if (rootReady) {
                     numeric = PrivilegeManager.Root.getPermissions(context, file.getAbsolutePath());
                     ownerStr = PrivilegeManager.Root.getOwner(context, file.getAbsolutePath());
                 }
@@ -508,38 +555,44 @@ public class FilePropertiesDialog {
             final int[] checkedItem = new int[]{initialSelected};
 
             context.handler.post(() -> {
-                AlertDialog ownerDialog = dialogUtil.getDialogBuilder()
+                AlertDialog ownerDialog = BaseDialog.builder(context)
                         .setTitle(context.getString(R.string.owner))
                         .setSingleChoiceItems(ownerList.toArray(new String[0]), initialSelected, (d, which) -> checkedItem[0] = which)
                         .setNegativeButton(android.R.string.cancel, null)
                         .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                             if (checkedItem[0] >= 0 && checkedItem[0] < ownerList.size()) {
                                 String selectedOwner = ownerList.get(checkedItem[0]);
-                                AppExecutors.io().execute(() -> {
-                                    try {
-                                        PrivilegeManager.Root.executeFs(context,
-                                                "chown " + selectedOwner + " " + ShellQuote.escapeShellArg(file.getAbsolutePath()), 30);
-                                        PrivilegeManager.Root.invalidateListCache(context);
-                                        context.handler.post(() -> {
-                                            if (ownerView != null) ownerView.setText(selectedOwner);
-                                            Extensions.showMessage(context, R.string.owner_updated);
-                                        });
-                                    } catch (Exception e) {
-                                        context.handler.post(() -> new ErrorUtil(context).showError(e));
-                                    }
-                                });
+                                DeadManWarningDialog.confirmFileOp(context,
+                                        DeadManProtectionManager.OperationType.PERMISSIONS_OR_OWNER,
+                                        file.getAbsolutePath(), true,
+                                        () -> AppExecutors.io().execute(() -> {
+                                            try {
+                                                PrivilegeManager.Root.executeFs(context,
+                                                        "chown " + selectedOwner + " " + ShellQuote.escapeShellArg(file.getAbsolutePath()), 30);
+                                                PrivilegeManager.Root.invalidateListCache(context);
+                                                context.handler.post(() -> {
+                                                    if (ownerView != null) ownerView.setText(selectedOwner);
+                                                    Extensions.showMessage(context, R.string.owner_updated);
+                                                });
+                                            } catch (Exception e) {
+                                                context.handler.post(() -> new ErrorUtil(context).showError(e));
+                                            }
+                                        }));
                             }
                         })
                         .create();
                 dialogUtil.styleAlertDialog(ownerDialog);
-                ownerDialog.show();
             });
         });
     }
 
     private void showPermissionsDialog(File file, TextView permView) {
-        PermissionsEditorHelper editor = new PermissionsEditorHelper(context);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        PermissionsEditorHelper editor = new PermissionsEditorHelper(dialogContext);
         View editorView = editor.createPermissionsEditor("0000");
+        ScrollView scroll = new ScrollView(dialogContext);
+        scroll.addView(editorView);
 
         AppExecutors.io().execute(() -> {
             String perms = PrivilegeManager.Root.getPermissions(context, file.getAbsolutePath());
@@ -550,49 +603,56 @@ public class FilePropertiesDialog {
             });
         });
 
-        AlertDialog permDialog = dialogUtil.getDialogBuilder()
+        AlertDialog permDialog = builder
                 .setTitle(context.getString(R.string.permissions))
-                .setView(wrapInScroll(editorView))
+                .setView(scroll)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                     if (!editor.isReady()) return;
                     String permsStr = String.valueOf(editor.getNumericValue());
-                    AppExecutors.io().execute(() -> {
-                        try {
-                            PrivilegeManager.Root.chmodFs(context, file.getAbsolutePath(), permsStr);
-                            PrivilegeManager.Root.invalidateListCache(context);
-                            String updatedSymbolic = PermissionsEditorHelper.numericToSymbolic(permsStr);
-                            final String newDisplay = updatedSymbolic + " (" + permsStr + ")";
-                            context.handler.post(() -> {
-                                if (permView != null) permView.setText(newDisplay);
-                                Extensions.showMessage(context, R.string.permissions_updated);
-                            });
-                        } catch (Exception e) {
-                            context.handler.post(() -> new ErrorUtil(context).showError(e));
-                        }
-                    });
+                    DeadManWarningDialog.confirmFileOp(context,
+                            DeadManProtectionManager.OperationType.PERMISSIONS_OR_OWNER,
+                            file.getAbsolutePath(), true,
+                            () -> AppExecutors.io().execute(() -> {
+                                try {
+                                    PrivilegeManager.Root.chmodFs(context, file.getAbsolutePath(), permsStr);
+                                    PrivilegeManager.Root.invalidateListCache(context);
+                                    String updatedSymbolic = PermissionsEditorHelper.numericToSymbolic(permsStr);
+                                    final String newDisplay = updatedSymbolic + " (" + permsStr + ")";
+                                    context.handler.post(() -> {
+                                        if (permView != null) permView.setText(newDisplay);
+                                        Extensions.showMessage(context, R.string.permissions_updated);
+                                    });
+                                } catch (Exception e) {
+                                    context.handler.post(() -> new ErrorUtil(context).showError(e));
+                                }
+                            }));
                 })
                 .create();
         dialogUtil.styleAlertDialog(permDialog);
     }
 
     private void showMimeDialog(File file) {
-        LinearLayout layout = new LinearLayout(context);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        LinearLayout layout = new LinearLayout(dialogContext);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(20);
         layout.setPadding(pad, dp(12), pad, dp(12));
 
-        addPropertyRow(layout, context.getString(R.string.reported_mime), MimeUtil.getReportedMimeType(context, file));
-        TextView realMimeView = addPropertyRow(layout, context.getString(R.string.real_mime), "…");
+        addPropertyRow(dialogContext, layout, context.getString(R.string.reported_mime), MimeUtil.getReportedMimeType(context, file));
+        TextView realMimeView = addPropertyRow(dialogContext, layout, context.getString(R.string.real_mime), "…");
 
         AppExecutors.io().execute(() -> {
             String realMime = MimeUtil.getRealMimeType(file);
             context.handler.post(() -> realMimeView.setText(realMime != null ? realMime : "—"));
         });
 
-        AlertDialog mimeDialog = dialogUtil.getDialogBuilder()
+        ScrollView scroll = new ScrollView(dialogContext);
+        scroll.addView(layout);
+        AlertDialog mimeDialog = builder
                 .setTitle(context.getString(R.string.mime))
-                .setView(wrapInScroll(layout))
+                .setView(scroll)
                 .setPositiveButton(R.string.close, null)
                 .create();
         dialogUtil.styleAlertDialog(mimeDialog);
@@ -605,8 +665,12 @@ public class FilePropertiesDialog {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
         String initialText = sdf.format(new Date(currentMtime));
 
-        TextInputLayout box = UiFields.box(context, null);
-        EditText input = UiFields.field(box, InputType.TYPE_CLASS_DATETIME);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        TextInputLayout box = MpFields.outlinedText(dialogContext,
+                context.getString(R.string.modified), null, false);
+        EditText input = box.getEditText();
+        input.setInputType(InputType.TYPE_CLASS_DATETIME);
         input.setText(initialText);
         input.setSingleLine(true);
         box.setEndIconMode(TextInputLayout.END_ICON_CUSTOM);
@@ -624,7 +688,7 @@ public class FilePropertiesDialog {
             int hour = cal.get(Calendar.HOUR_OF_DAY);
             int minute = cal.get(Calendar.MINUTE);
 
-            new DatePickerDialog(context, (datePicker, y, m, d) -> new TimePickerDialog(context, (timePicker, h, min) -> {
+            new DatePickerDialog(dialogContext, (datePicker, y, m, d) -> new TimePickerDialog(dialogContext, (timePicker, h, min) -> {
                 Calendar res = Calendar.getInstance();
                 res.set(y, m, d, h, min, 0);
                 input.setText(sdf.format(new Date(res.getTimeInMillis())));
@@ -632,12 +696,12 @@ public class FilePropertiesDialog {
         });
 
         int pad = dp(16);
-        LinearLayout container = new LinearLayout(context);
+        LinearLayout container = new LinearLayout(dialogContext);
         container.setOrientation(LinearLayout.VERTICAL);
         container.setPadding(pad, dp(8), pad, dp(8));
         container.addView(box);
 
-        AlertDialog dialog = dialogUtil.getDialogBuilder()
+        AlertDialog dialog = builder
                 .setTitle(context.getString(R.string.mtime_edit_title))
                 .setView(container)
                 .setNeutralButton(R.string.current_time, (d, w) -> {
@@ -744,8 +808,12 @@ public class FilePropertiesDialog {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
         String initialText = sdf.format(new Date(current));
 
-        TextInputLayout box = UiFields.box(context, null);
-        EditText input = UiFields.field(box, InputType.TYPE_CLASS_DATETIME);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        TextInputLayout box = MpFields.outlinedText(dialogContext,
+                context.getString(R.string.date_taken), null, false);
+        EditText input = box.getEditText();
+        input.setInputType(InputType.TYPE_CLASS_DATETIME);
         input.setText(initialText);
         input.setSingleLine(true);
         box.setEndIconMode(TextInputLayout.END_ICON_CUSTOM);
@@ -764,7 +832,7 @@ public class FilePropertiesDialog {
             int hour = cal.get(Calendar.HOUR_OF_DAY);
             int minute = cal.get(Calendar.MINUTE);
 
-            new DatePickerDialog(context, (datePicker, y, m, d) -> new TimePickerDialog(context, (timePicker, h, min) -> {
+            new DatePickerDialog(dialogContext, (datePicker, y, m, d) -> new TimePickerDialog(dialogContext, (timePicker, h, min) -> {
                 Calendar res = Calendar.getInstance();
                 res.set(y, m, d, h, min, 0);
                 input.setText(sdf.format(new Date(res.getTimeInMillis())));
@@ -772,12 +840,12 @@ public class FilePropertiesDialog {
         });
 
         int pad = dp(16);
-        LinearLayout container = new LinearLayout(context);
+        LinearLayout container = new LinearLayout(dialogContext);
         container.setOrientation(LinearLayout.VERTICAL);
         container.setPadding(pad, dp(8), pad, dp(8));
         container.addView(box);
 
-        AlertDialog dialog = dialogUtil.getDialogBuilder()
+        AlertDialog dialog = builder
                 .setTitle(context.getString(R.string.date_taken))
                 .setView(container)
                 .setNeutralButton(R.string.current_time, (d, w) -> {
@@ -897,6 +965,40 @@ public class FilePropertiesDialog {
         } catch (Exception ignored) {}
     }
 
+    private TextView addPropertyRow(Context dialogContext, LinearLayout container, String label, String value) {
+        LinearLayout row = new LinearLayout(dialogContext);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7), 0, dp(7));
+
+        TextView labelView = new TextView(dialogContext);
+        labelView.setText(label);
+        labelView.setTextAppearance(dialogContext, com.google.android.material.R.style.TextAppearance_Material3_LabelLarge);
+        labelView.setTextColor(MaterialColors.getColor(dialogContext,
+                com.google.android.material.R.attr.colorOnSurfaceVariant, labelView.getCurrentTextColor()));
+        AppFont.applyTo(labelView);
+        labelView.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.3f));
+
+        TextView valueView = new TextView(dialogContext);
+        valueView.setText(value == null ? "—" : value);
+        valueView.setTextAppearance(dialogContext, com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
+        valueView.setTextColor(MaterialColors.getColor(dialogContext,
+                com.google.android.material.R.attr.colorOnSurface, valueView.getCurrentTextColor()));
+        AppFont.applyTo(valueView);
+        valueView.setOnLongClickListener(v -> {
+            Object tag = valueView.getTag();
+            CharSequence toCopy = (tag instanceof CharSequence cs && !TextUtils.isEmpty(cs)) ? cs : valueView.getText();
+            CopyUtil.copyToClipboard(context, toCopy);
+            return true;
+        });
+        valueView.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f));
+
+        row.addView(labelView);
+        row.addView(valueView);
+        container.addView(row);
+        return valueView;
+    }
+
     private TextView addPropertyRow(LinearLayout container, String label, String value) {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -983,8 +1085,23 @@ public class FilePropertiesDialog {
 
     private void showRenameFromProperties(File file, String fileName, TextView nameView,
                                            TextView titleView, AlertDialog[] selfDialog) {
-        View rnm = LayoutInflater.from(context).inflate(R.layout.enter_name, null);
-        EditText renameInput = rnm.findViewById(R.id.m_et_edittext);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        TextInputLayout rnm = MpFields.outlinedText(dialogContext,
+                context.getString(R.string.enter_name), null, false);
+        rnm.setEndIconMode(TextInputLayout.END_ICON_CLEAR_TEXT);
+        EditText renameInput = rnm.getEditText();
+        renameInput.setId(R.id.m_et_edittext);
+        renameInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        renameInput.setSingleLine(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            renameInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        }
+        ViewGroup.MarginLayoutParams inputLayoutParams =
+                (ViewGroup.MarginLayoutParams) renameInput.getLayoutParams();
+        int inputMargin = dp(5);
+        inputLayoutParams.setMargins(inputMargin, inputMargin, inputMargin, inputMargin);
+        renameInput.setLayoutParams(inputLayoutParams);
         renameInput.setText(fileName);
         boolean isFile = !file.isDirectory();
         RenameHelper.selectBaseName(renameInput, isFile);
@@ -992,7 +1109,7 @@ public class FilePropertiesDialog {
             RenameHelper.selectBaseName(renameInput, isFile);
             return true;
         });
-        AlertDialog renameDialog = dialogUtil.getDialogBuilder()
+        AlertDialog renameDialog = builder
                 .setTitle(context.rss.getString(R.string.rename_1, fileName))
                 .setView(rnm)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -1070,7 +1187,7 @@ public class FilePropertiesDialog {
             }
         }
         try {
-            if (PrivilegeManager.Root.isRootAvailable(context)) {
+            if (PrivilegeManager.Root.isRootMode(context) && PrivilegeManager.Root.isRootAvailable(context)) {
                 ShellSession.ShellResult res = PrivilegeManager.Root.executeFs(context,
                         "readlink " + ShellQuote.escapeShellArg(file.getAbsolutePath()), 5);
                 if (res.isSuccess() && res.output() != null) {
@@ -1086,14 +1203,29 @@ public class FilePropertiesDialog {
         if (file == null) return;
         String currentTarget = symTargetView != null && symTargetView.getText() != null
                 ? symTargetView.getText().toString() : "";
-        View view = LayoutInflater.from(context).inflate(R.layout.enter_name, null);
-        EditText input = view.findViewById(R.id.m_et_edittext);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        TextInputLayout view = MpFields.outlinedText(dialogContext,
+                context.getString(R.string.symlink_target_hint), null, false);
+        view.setEndIconMode(TextInputLayout.END_ICON_CLEAR_TEXT);
+        EditText input = view.getEditText();
+        input.setId(R.id.m_et_edittext);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setSingleLine(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        }
+        ViewGroup.MarginLayoutParams inputLayoutParams =
+                (ViewGroup.MarginLayoutParams) input.getLayoutParams();
+        int inputMargin = dp(5);
+        inputLayoutParams.setMargins(inputMargin, inputMargin, inputMargin, inputMargin);
+        input.setLayoutParams(inputLayoutParams);
         input.setText(currentTarget);
         if (!currentTarget.isEmpty()) {
             input.setSelection(currentTarget.length());
         }
 
-        AlertDialog editDialog = dialogUtil.getDialogBuilder()
+        AlertDialog editDialog = builder
                 .setTitle("Edit Symlink")
                 .setView(view)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -1101,41 +1233,7 @@ public class FilePropertiesDialog {
                     String newTarget = input.getText() == null ? "" : input.getText().toString().trim();
                     if (newTarget.isEmpty() || newTarget.equals(currentTarget)) return;
                     AppExecutors.io().execute(() -> {
-                        boolean updated = false;
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            try {
-                                Path p = file.toPath();
-                                Files.deleteIfExists(p);
-                                Files.createSymbolicLink(p, Paths.get(newTarget));
-                                updated = true;
-                            } catch (Exception ignored) {}
-                        }
-                        if (!updated) {
-                            try {
-                                if (PrivilegeManager.Root.isRootAvailable(context)) {
-                                    String cmd = "ln -snf " + ShellQuote.escapeShellArg(newTarget) + " " + ShellQuote.escapeShellArg(file.getAbsolutePath());
-                                    ShellSession.ShellResult res = PrivilegeManager.Root.executeFs(context, cmd, 10);
-                                    if (res.isSuccess()) {
-                                        PrivilegeManager.Root.invalidateListCache(context);
-                                        updated = true;
-                                    }
-                                }
-                            } catch (Exception ignored) {}
-                        }
-                        if (!updated) {
-                            try {
-                                if (PrivilegeManager.shizuku().isGranted()) {
-                                    String cmd = "ln -snf " + ShellQuote.escapeShellArg(newTarget) + " " + ShellQuote.escapeShellArg(file.getAbsolutePath());
-                                    ShellSession.Result res =
-                                            PrivilegeManager.shizuku().exec(cmd, 10);
-                                    if (res.success) {
-                                        updated = true;
-                                    }
-                                }
-                            } catch (Exception ignored) {}
-                        }
-
-                        final boolean success = updated;
+                        final boolean success = writeSymbolicLink(context, file, newTarget, true);
                         context.handler.post(() -> {
                             if (success) {
                                 if (symTargetView != null) symTargetView.setText(newTarget);
@@ -1151,6 +1249,183 @@ public class FilePropertiesDialog {
                 .create();
         KeyboardUtil.focusOnShow(editDialog, input, false);
         dialogUtil.styleAlertDialog(editDialog);
+    }
+
+    /**
+     * Returns {@code true} when {@code dir} is a local POSIX directory where this app,
+     * enabled Root, or Shizuku can create symbolic links.
+     */
+    public static boolean canCreateSymlinkInDir(Context context, File dir) {
+        if (dir == null || dir instanceof RemoteFile || dir instanceof FTPFileWrapper
+                || SafFs.isSaf(dir)) {
+            return false;
+        }
+        boolean rootWritable = context != null
+                && PrivilegeManager.Root.isRootFileOpsEnabled(context)
+                && PrivilegeManager.Root.isRootAvailableCached(context);
+        boolean shizukuGranted = false;
+        try {
+            shizukuGranted = PrivilegeManager.shizuku().isGranted();
+        } catch (Exception ignored) {
+        }
+        return PathGuards.canCreateSymlinkInPath(
+                dir.getAbsolutePath(), dir.canWrite(), rootWritable, shizukuGranted);
+    }
+
+    /**
+     * Picks the destination directory for a new symbolic link pointing to {@code targetFolder}:
+     * prefers the opposite pane when it supports symlinks and differs from {@code targetFolder}'s
+     * parent, otherwise falls back to the parent directory if it supports symlinks.
+     */
+    static File resolveSymlinkDestDir(MainActivity activity, File targetFolder, boolean fromPane1) {
+        if (activity == null || targetFolder == null || !targetFolder.isDirectory()
+                || targetFolder instanceof RemoteFile || targetFolder instanceof FTPFileWrapper
+                || SafFs.isSaf(targetFolder)) {
+            return null;
+        }
+        File parentDir = targetFolder.getParentFile();
+        File otherFolder = fromPane1 ? activity.pane2Folder : activity.pane1Folder;
+        if (canCreateSymlinkInDir(activity, otherFolder) && !sameDirectory(otherFolder, parentDir)) {
+            return otherFolder;
+        }
+        if (canCreateSymlinkInDir(activity, parentDir)) {
+            return parentDir;
+        }
+        return null;
+    }
+
+    /** Returns {@code true} when the Symlink menu action should be available for {@code targetFolder}. */
+    public static boolean canCreateSymlinkForTarget(MainActivity activity, File targetFolder,
+                                                    boolean fromPane1, boolean multi, boolean isInZip) {
+        return !multi && !isInZip
+                && resolveSymlinkDestDir(activity, targetFolder, fromPane1) != null;
+    }
+
+    /**
+     * Prompts to create a symbolic link pointing to {@code targetFolder}, defaulting the new link
+     * destination to the opposite pane (or a unique sibling name when both panes show the same folder).
+     */
+    public void showCreateSymlinkDialog(File targetFolder, boolean fromPane1) {
+        if (targetFolder == null) return;
+        File defaultDir = resolveSymlinkDestDir(context, targetFolder, fromPane1);
+        if (defaultDir == null) {
+            Extensions.showMessage(context, R.string.symlink_create_failed);
+            return;
+        }
+        boolean useOther = !sameDirectory(defaultDir, targetFolder.getParentFile());
+        String defaultName = useOther ? targetFolder.getName() : targetFolder.getName() + "_link";
+        File suggestedLink = new File(defaultDir, defaultName);
+
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(context);
+        Context dialogContext = builder.getContext();
+        LinearLayout container = new LinearLayout(dialogContext);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int padH = dp(20);
+        int padV = dp(8);
+        container.setPadding(padH, padV, padH, padV);
+
+        TextInputLayout linkLayout = MpFields.outlinedText(dialogContext,
+                context.getString(R.string.symlink_path_hint), null, false);
+        EditText linkInput = linkLayout.getEditText();
+        linkInput.setText(suggestedLink.getAbsolutePath());
+        linkInput.setSingleLine(true);
+        container.addView(linkLayout);
+
+        TextInputLayout targetLayout = MpFields.outlinedText(dialogContext,
+                context.getString(R.string.symlink_target_hint), null, false);
+        LinearLayout.LayoutParams targetLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        targetLp.topMargin = dp(10);
+        targetLayout.setLayoutParams(targetLp);
+        EditText targetInput = targetLayout.getEditText();
+        targetInput.setText(targetFolder.getAbsolutePath());
+        targetInput.setSingleLine(true);
+        container.addView(targetLayout);
+
+        AlertDialog dialog = builder
+                .setTitle(R.string.symlink_create_title)
+                .setView(container)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        KeyboardUtil.focusOnShow(dialog, linkInput, false);
+        dialogUtil.styleAlertDialog(dialog);
+
+        Button okButton = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+        if (okButton != null) {
+            okButton.setOnClickListener(v -> {
+                String rawLink = linkInput.getText() == null ? "" : linkInput.getText().toString().trim();
+                String rawTarget = targetInput.getText() == null ? "" : targetInput.getText().toString().trim();
+                if (rawLink.isEmpty() || rawTarget.isEmpty()) return;
+
+                File linkFile = !rawLink.contains("/") && defaultDir != null
+                        ? new File(defaultDir, rawLink) : new File(rawLink);
+                AppExecutors.io().execute(() -> {
+                    boolean exists = linkFile.exists()
+                            || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            && Files.isSymbolicLink(linkFile.toPath()));
+                    if (exists) {
+                        context.handler.post(() -> Extensions.showMessage(context, R.string.symlink_exists));
+                        return;
+                    }
+                    boolean created = writeSymbolicLink(context, linkFile, rawTarget, false);
+                    context.handler.post(() -> {
+                        if (created) {
+                            dialog.dismiss();
+                            File destParent = linkFile.getParentFile();
+                            if (sameDirectory(destParent, context.pane1Folder)) {
+                                context.refreshPaneAfterChange(true, linkFile.getName());
+                            }
+                            if (sameDirectory(destParent, context.pane2Folder)) {
+                                context.refreshPaneAfterChange(false, linkFile.getName());
+                            }
+                            Extensions.showMessage(context, R.string.symlink_created);
+                        } else {
+                            Extensions.showMessage(context, R.string.symlink_create_failed);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    private static boolean sameDirectory(File a, File b) {
+        return a != null && b != null && a.getAbsolutePath().equals(b.getAbsolutePath());
+    }
+
+    /** Creates or updates a symbolic link using NIO, falling back to Root and Shizuku {@code ln}. */
+    public static boolean writeSymbolicLink(Context context, File linkFile, String targetPath, boolean overwrite) {
+        if (linkFile == null || TextUtils.isEmpty(targetPath)) return false;
+        File linkParent = linkFile.getParentFile();
+        if (linkParent != null && !PathGuards.isPosixSymlinkFilesystemPath(linkParent.getAbsolutePath())) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Path p = linkFile.toPath();
+                if (overwrite) Files.deleteIfExists(p);
+                Files.createSymbolicLink(p, Paths.get(targetPath));
+                return true;
+            } catch (Exception ignored) {}
+        }
+        String cmd = io.github.abdurazaaqmohammed.feature.files.BatchPrivilegeFileOps
+                .buildSymlinkCommand(targetPath, linkFile.getAbsolutePath(), overwrite);
+        try {
+            if (PrivilegeManager.Root.isRootMode(context) && PrivilegeManager.Root.isRootAvailable(context)) {
+                ShellSession.ShellResult res = PrivilegeManager.Root.executeFs(context, cmd, 10);
+                if (res.isSuccess()) {
+                    PrivilegeManager.Root.invalidateListCache(context);
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (PrivilegeManager.shizuku().isGranted()) {
+                ShellSession.Result res = PrivilegeManager.shizuku().exec(cmd, 10);
+                if (res.success) return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     private void navigateToSymlinkTarget(String symTarget, File symlinkFile) {

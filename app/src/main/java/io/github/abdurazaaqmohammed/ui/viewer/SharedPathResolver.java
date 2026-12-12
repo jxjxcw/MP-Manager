@@ -1,7 +1,11 @@
 package io.github.abdurazaaqmohammed.ui.viewer;
 
 import io.github.abdurazaaqmohammed.privilege.api.PrivilegeManager;
+import io.github.abdurazaaqmohammed.privilege.api.ShellSession;
+import io.github.abdurazaaqmohammed.privilege.internal.AccessManager;
+import io.github.abdurazaaqmohammed.privilege.internal.RootManager;
 import io.github.abdurazaaqmohammed.util.text.PackageGuards;
+import io.github.abdurazaaqmohammed.util.text.ShellQuote;
 
 
 import android.content.ContentUris;
@@ -24,11 +28,14 @@ import android.util.Log;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 
@@ -85,12 +92,18 @@ public final class SharedPathResolver {
          * of presenting them as the definite file.
          */
         public boolean potential;
+        /**
+         * True when the content was shared from another Android user/profile
+         * (e.g. the work profile). Its file lives in that profile's storage,
+         * which this process cannot see, so no lookup is attempted.
+         */
+        public boolean otherProfile;
         public String displayName;
         public long size = -1;
     }
 
     /** A name-search hit plus whether the size confirmed it. */
-    private static final class Hit {
+    static final class Hit {
         final String path;
         final boolean sizeMatched;
 
@@ -126,14 +139,28 @@ public final class SharedPathResolver {
         }
         log("meta: name=" + r.displayName + " size=" + r.size);
 
+        // 0. Cross-profile share (work profile -> personal or back). The system
+        // forwards such Uris as content://<userId>@<authority>/..., and the file
+        // sits in the other profile's storage (/storage/emulated/<userId>, its
+        // /data/user/<userId>), which no step below can reach. Searching anyway
+        // only burns the whole budget and, worse, can "find" an unrelated file
+        // with the same name in this profile. Stop right away.
+        if (isFromOtherUser(uri)) {
+            log("step0 uri belongs to another user/profile, skipping lookup");
+            r.otherProfile = true;
+            return r;
+        }
+
         // 1. file:// — direct, no query at all. The exact path is known.
         try {
             if ("file".equalsIgnoreCase(uri.getScheme())) {
                 String p = uri.getPath();
                 log("step1 file:// path=" + p);
-                if (p != null && !p.isEmpty() && accept(ctx, p, r)) {
-                    r.potential = false;
-                    return r;
+                if (p != null && !p.isEmpty()) {
+                    if (accept(ctx, p, r) || (r.inaccessible && r.path != null)) {
+                        r.potential = false;
+                        return r;
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -144,9 +171,11 @@ public final class SharedPathResolver {
             if (DocumentsContract.isDocumentUri(ctx, uri)) {
                 String p = resolveDocument(ctx, uri, r);
                 log("step2 document uri -> " + p);
-                if (p != null && accept(ctx, p, r)) {
-                    r.potential = false;
-                    return r;
+                if (p != null) {
+                    if (accept(ctx, p, r) || (r.inaccessible && r.path != null)) {
+                        r.potential = false;
+                        return r;
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -158,9 +187,11 @@ public final class SharedPathResolver {
         // e.g. /data/data/<pkg>/files instead of falling through to guessing.
         try {
             String p = resolveFileProviderFromManifest(ctx, uri, sourcePackage);
-            if (p != null && accept(ctx, p, r)) {
-                r.potential = false;
-                return r;
+            if (p != null) {
+                if (accept(ctx, p, r) || (r.inaccessible && r.path != null)) {
+                    r.potential = false;
+                    return r;
+                }
             }
         } catch (Exception ignored) {
         }
@@ -263,6 +294,26 @@ public final class SharedPathResolver {
         }
         log("resolve done: path=" + r.path + " inaccessible=" + r.inaccessible);
         return r;
+    }
+
+    /**
+     * True for content Uris whose authority carries a user id other than ours
+     * ("10@com.example.provider"). The framework adds that prefix when an
+     * intent crosses users/profiles.
+     */
+    public static boolean isFromOtherUser(Uri uri) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) return false;
+        String authority = uri.getEncodedAuthority();
+        if (authority == null) return false;
+        int at = authority.indexOf('@');
+        if (at <= 0) return false;
+        try {
+            int userId = Integer.parseInt(authority.substring(0, at));
+            int myUserId = android.os.Process.myUid() / 100000; // PER_USER_RANGE
+            return userId >= 0 && userId != myUserId;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private static String nameForSearch(Uri uri, Result r) {
@@ -683,6 +734,13 @@ public final class SharedPathResolver {
         // modern Android; walking both doubled the elevated work for nothing.
         bases.add("/data/data/" + pkg);
         int[] visited = {0};
+        // One root find round-trip beats a per-directory shell walk by orders
+        // of magnitude on large data trees, so try it first when root is the
+        // active backend. Shizuku has no equivalent single-shot command here.
+        if (elevated && AccessManager.active(ctx) == AccessManager.Backend.ROOT) {
+            Hit fast = findWithRoot(ctx, bases, name, size, deadline);
+            if (fast != null) return fast;
+        }
         boolean userZeroReachable = false;
         for (String base : bases) {
             if (isCancelled(cancel) || System.currentTimeMillis() > deadline) return null;
@@ -701,6 +759,61 @@ public final class SharedPathResolver {
             if (hit != null) return hit;
         }
         return null;
+    }
+
+    /**
+     * Single-shot {@code find} through the root shell over the given base
+     * dirs. Returns a hit as soon as a size-matched path shows up; without a
+     * usable size the first same-name path wins. Null when the shell finds
+     * nothing or fails, which sends the caller to the ordinary walk.
+     */
+    private static Hit findWithRoot(Context ctx, List<String> bases, String name, long size,
+                                    long deadline) {
+        long remainingMs = deadline - System.currentTimeMillis();
+        if (remainingMs <= 0) return null;
+        // Cap the shell wait at the shared walk budget so one item cannot
+        // stall resolveAll() for 15 s past its deadline.
+        int timeoutSec = (int) Math.min(15, Math.max(1, (remainingMs + 999) / 1000));
+        StringBuilder cmd = new StringBuilder("find");
+        for (String base : bases) cmd.append(' ').append(shellQuote(base));
+        cmd.append(" -type f -name ").append(shellQuote(name));
+        cmd.append(" -exec stat -c %s::%n {} +");
+        try {
+            long started = System.currentTimeMillis();
+            ShellSession.ShellResult r = RootManager.getInstance(ctx).execute(cmd.toString(), timeoutSec);
+            // A kill at the timeout can truncate output before a better
+            // (size-matched) hit; treat elapsed-at-cap as failure and let
+            // the ordinary walk decide with the full tree.
+            if (System.currentTimeMillis() - started >= timeoutSec * 1000L) return null;
+            return hitFromStatOutput(r.output(), size);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Parses {@code stat -c %s::%n} lines into the best hit: size match first, else first name match. */
+    static Hit hitFromStatOutput(String output, long size) {
+        if (output == null) return null;
+        Hit nameMatch = null;
+        for (String line : output.split("\n")) {
+            int sep = line.indexOf("::");
+            if (sep <= 0) continue;
+            String path = line.substring(sep + 2).trim();
+            if (path.isEmpty()) continue;
+            long len;
+            try {
+                len = Long.parseLong(line.substring(0, sep).trim());
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (size > 0 && len == size) return new Hit(path, true);
+            if (nameMatch == null) nameMatch = new Hit(path, false);
+        }
+        return nameMatch;
+    }
+
+    private static String shellQuote(String s) {
+        return ShellQuote.quoteForSh(s);
     }
 
     /**
@@ -943,54 +1056,99 @@ public final class SharedPathResolver {
 
     /**
      * Records the path and classifies protected trees: anything the app uid
-     * cannot stat under /data (or similar) is only locatable with an elevated
-     * backend — otherwise it is reported as inaccessible instead of pretending
-     * a disk walk could find it.
+     * cannot actually read/open under /data or another app's Android/data|obb
+     * is only locatable with an elevated backend — otherwise it is reported as
+     * inaccessible instead of pretending a local FUSE check could read it.
      */
     private static boolean accept(Context ctx, String path, Result r) {
         if (path == null || path.isEmpty()) return false;
+        boolean protectedPath = isProtected(ctx, path);
         try {
-            if (new File(path).exists()) {
-                r.path = path;
-                r.needsElevated = isProtected(path);
-                r.inaccessible = false;
-                return true;
+            File f = new File(path);
+            if (isDirectlyAccessible(f)) {
+                boolean parentBlocked = protectedPath && f.getParentFile() != null
+                        && f.getParentFile().list() == null;
+                if (!parentBlocked) {
+                    r.path = path;
+                    r.needsElevated = false;
+                    r.inaccessible = false;
+                    return true;
+                }
             }
         } catch (Exception ignored) {
         }
+        boolean elevated = false;
         try {
-            if (PrivilegeManager.Files.exists(ctx, path)) {
-                r.path = path;
-                r.needsElevated = true;
-                r.inaccessible = false;
-                return true;
-            }
+            elevated = PrivilegeManager.Files.fileOpsOn(ctx);
         } catch (Exception ignored) {
         }
-        if (isProtected(path)) {
-            boolean elevated;
+        if (elevated) {
             try {
-                elevated = PrivilegeManager.Files.fileOpsOn(ctx);
-            } catch (Exception e) {
-                elevated = false;
+                if (PrivilegeManager.Files.elevatedExists(ctx, path)) {
+                    r.path = path;
+                    r.needsElevated = true;
+                    r.inaccessible = false;
+                    return true;
+                }
+            } catch (Exception ignored) {
             }
-            if (!elevated) {
-                // Remember the path so the UI can explain *why* locate is off,
-                // but don't treat it as resolved.
-                if (r.path == null) r.path = path;
-                r.needsElevated = true;
-                r.inaccessible = true;
-            }
+        }
+        if (protectedPath && !elevated) {
+            // Remember the path so the UI can explain *why* locate is off,
+            // but don't treat it as resolved.
+            if (r.path == null) r.path = path;
+            r.needsElevated = true;
+            r.inaccessible = true;
         }
         return false;
     }
 
-    private static boolean isProtected(String path) {
-        return path.startsWith("/data/")
+    private static boolean isDirectlyAccessible(File f) {
+        if (f == null) return false;
+        try {
+            if (!f.exists()) return false;
+            if (f.isDirectory()) {
+                return f.list() != null;
+            }
+            if (f.isFile()) {
+                try (InputStream in = new FileInputStream(f)) {
+                    return true;
+                }
+            }
+            return f.canRead();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isProtected(Context ctx, String path) {
+        if (path == null || path.isEmpty()) return false;
+        if (path.startsWith("/data/")
                 || path.equals("/data")
                 || path.startsWith("/config/")
                 || path.startsWith("/sys/")
-                || path.startsWith("/proc/");
+                || path.startsWith("/proc/")) {
+            return true;
+        }
+        String normalized = path;
+        while (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        String lower = normalized.toLowerCase(Locale.ROOT);
+        return isProtectedScopedSegment(ctx, normalized, lower, "/android/data")
+                || isProtectedScopedSegment(ctx, normalized, lower, "/android/obb");
+    }
+
+    private static boolean isProtectedScopedSegment(Context ctx, String path, String lower, String marker) {
+        if (lower.endsWith(marker)) return true;
+        int idx = lower.indexOf(marker + "/");
+        if (idx < 0) return false;
+        int pkgStart = idx + marker.length() + 1;
+        int nextSlash = path.indexOf('/', pkgStart);
+        String pkg = nextSlash >= 0 ? path.substring(pkgStart, nextSlash) : path.substring(pkgStart);
+        if (pkg.isEmpty()) return true;
+        String ownPkg = ctx != null ? ctx.getPackageName() : null;
+        return ownPkg == null || ownPkg.isEmpty() || !ownPkg.equals(pkg);
     }
 
     private static boolean isCancelled(Cancel cancel) {

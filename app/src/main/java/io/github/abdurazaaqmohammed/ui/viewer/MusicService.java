@@ -11,7 +11,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.media.MediaMetadataRetriever;
 import android.os.Build;
 import android.os.IBinder;
@@ -24,6 +23,7 @@ import androidx.core.app.NotificationCompat;
 
 import io.github.abdurazaaqmohammed.ui.main.MainActivity;
 import io.github.abdurazaaqmohammed.MPManager.R;
+import io.github.abdurazaaqmohammed.util.misc.BitmapUtils;
 
 public class MusicService extends Service implements PlayerManager.PlaybackCallback {
 
@@ -88,8 +88,8 @@ public class MusicService extends Service implements PlayerManager.PlaybackCallb
                 case ACTION_PLAY_PAUSE: playerManager.playPause(); break;
                 case ACTION_NEXT: playerManager.next(); break;
                 case ACTION_PREV: playerManager.previous(); break;
-                case ACTION_STOP: playerManager.stop(); break;
-                case ACTION_CLOSE: stopSelf(); break;
+                case ACTION_STOP: playerManager.clearQueue(); break;
+                case ACTION_CLOSE: playerManager.clearQueue(); stopSelf(); break;
                 default: updateNotification(); break;
             }
         } else {
@@ -200,7 +200,17 @@ public class MusicService extends Service implements PlayerManager.PlaybackCallb
             mmBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM, item.album);
             mmBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration);
             if (artwork != null) mmBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork);
-            mediaSession.setMetadata(mmBuilder.build());
+            try {
+                mediaSession.setMetadata(mmBuilder.build());
+            } catch (RuntimeException binderTooLarge) {
+                if (artwork != null) {
+                    mmBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, null);
+                    try {
+                        mediaSession.setMetadata(mmBuilder.build());
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
         }
 
         if (!isForeground) {
@@ -220,14 +230,12 @@ public class MusicService extends Service implements PlayerManager.PlaybackCallb
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
         try {
             mmr.setDataSource(this, item.uri);
-            byte[] art = mmr.getEmbeddedPicture();
-            if (art != null) {
-                Bitmap bmp = BitmapFactory.decodeByteArray(art, 0, art.length);
-                if (bmp != null) { mmr.release(); return bmp; }
-            }
-        } catch (Exception ignored) {}
-        try { mmr.release(); } catch (Exception ignored) {}
-        return null;
+            return BitmapUtils.decodeSampled(mmr.getEmbeddedPicture(), 512);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+        }
     }
 
     private final BroadcastReceiver notificationReceiver = new BroadcastReceiver() {
@@ -238,7 +246,7 @@ public class MusicService extends Service implements PlayerManager.PlaybackCallb
             if (ACTION_PLAY_PAUSE.equals(action)) playerManager.playPause();
             else if (ACTION_NEXT.equals(action)) playerManager.next();
             else if (ACTION_PREV.equals(action)) playerManager.previous();
-            else if (ACTION_STOP.equals(action) || ACTION_CLOSE.equals(action)) { playerManager.stop(); stopSelf(); }
+            else if (ACTION_STOP.equals(action) || ACTION_CLOSE.equals(action)) { playerManager.clearQueue(); stopSelf(); }
             else if (ACTION_REFRESH.equals(action)) updateNotification();
         }
     };

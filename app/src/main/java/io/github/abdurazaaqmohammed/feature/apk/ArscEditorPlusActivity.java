@@ -7,6 +7,7 @@ import io.github.abdurazaaqmohammed.feature.apk.ArscTreeAdapter;
 
 import io.github.abdurazaaqmohammed.util.misc.ErrorUtil;
 import io.github.abdurazaaqmohammed.ui.common.util.KeyboardUtil;
+import io.github.abdurazaaqmohammed.ui.common.util.UiButtons;
 import io.github.abdurazaaqmohammed.data.prefs.MinimizedEditors;
 import io.github.abdurazaaqmohammed.data.prefs.SearchHistoryDropdown;
 import io.github.abdurazaaqmohammed.data.prefs.SearchHistoryHelper;
@@ -14,7 +15,9 @@ import io.github.abdurazaaqmohammed.data.prefs.SearchHistoryHelper;
 import android.annotation.SuppressLint;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
@@ -41,7 +44,14 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.drawable.DrawableCompat;
+import androidx.core.view.GravityCompat;
+import androidx.drawerlayout.widget.DrawerLayout;
 import io.github.abdurazaaqmohammed.ui.common.base.BaseActivity;
+import io.github.abdurazaaqmohammed.ui.main.MyDrawerLayout;
+import io.github.abdurazaaqmohammed.ui.common.util.PopupMenus;
+import io.github.abdurazaaqmohammed.ui.editor.EditorLongPressHints;
 
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -50,11 +60,16 @@ import androidx.viewpager2.widget.ViewPager2;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.checkbox.MaterialCheckBox;
+import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.tabs.TabLayout;
 import com.google.android.material.tabs.TabLayoutMediator;
 import com.google.android.material.textfield.MaterialAutoCompleteTextView;
 import com.google.android.material.textfield.TextInputLayout;
+
+import io.github.abdurazaaqmohammed.ui.common.base.BaseDialog;
+import io.github.abdurazaaqmohammed.ui.common.components.MpFields;
+import io.github.abdurazaaqmohammed.ui.common.util.DialogUtil;
 import com.reandroid.arsc.chunk.PackageBlock;
 import com.reandroid.arsc.chunk.TypeBlock;
 import com.reandroid.arsc.container.SpecTypePair;
@@ -65,14 +80,10 @@ import com.reandroid.arsc.value.ValueType;
 import net.lingala.zip4j.ZipFile;
 import net.lingala.zip4j.model.FileHeader;
 
-import io.github.abdurazaaqmohammed.ui.editor.TextEditorActivity;
 import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -102,6 +113,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
     boolean dirty = false;
     boolean batchRemove = false;
     boolean savedThisSession = false;
+    private String sourceFilePath;
 
     private MaterialToolbar toolbar;
     private TabLayout tabs;
@@ -115,7 +127,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
     private RecyclerView searchResultsRv;
     private SearchAdapter searchAdapter;
     private String lastSearchQuery = "";
-    private String lastSearchType = "xml";
+    private String lastSearchType = "XML";
     private String lastSearchPath = "";
     private boolean lastSearchSubfolders = true;
     private boolean lastMatchCase = false;
@@ -133,6 +145,9 @@ public class ArscEditorPlusActivity extends BaseActivity {
     private View stringsPage;
     private LinearLayout batchBar;
     private TextView batchLabel;
+    private MyDrawerLayout drawerLayout;
+    private MaterialToolbar drawerToolbar;
+    private ApkEditorSwitcher.Target dexSwitchTarget;
     /** Registered once in buildShell(); building it on a click would hit the STARTED-state rule. */
     private TranslationExportDialog translationExportDialog;
 
@@ -151,6 +166,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         String path = getIntent().getStringExtra("path");
         String apkPath = getIntent().getStringExtra("apkPath");
         String entryPath = getIntent().getStringExtra("zipEntryPath");
+        sourceFilePath = getIntent().getStringExtra("sourceFilePath");
         if (path == null) {
             finish();
             return;
@@ -163,6 +179,16 @@ public class ArscEditorPlusActivity extends BaseActivity {
             dirty = parked.dirty;
             batchRemove = parked.batchRemove;
             savedThisSession = parked.savedThisSession;
+            if (parked.lastSearchQuery != null) lastSearchQuery = parked.lastSearchQuery;
+            if (parked.lastSearchType != null) lastSearchType = parked.lastSearchType;
+            if (parked.lastSearchPath != null) lastSearchPath = parked.lastSearchPath;
+            lastSearchSubfolders = parked.lastSearchSubfolders;
+            lastMatchCase = parked.lastMatchCase;
+            lastIsRegex = parked.lastIsRegex;
+            if (parked.stringsFilterQuery != null) stringsFilterQuery = parked.stringsFilterQuery;
+            stringsMatchCase = parked.stringsMatchCase;
+            stringsRegex = parked.stringsRegex;
+            stringsExact = parked.stringsExact;
             if (dirty) markDirty();
             else toolbar.setSubtitle(name);
             rebuildTree();
@@ -174,6 +200,18 @@ public class ArscEditorPlusActivity extends BaseActivity {
         } else {
             loadAsync(new File(path), apkPath == null ? null : new File(apkPath), entryPath);
         }
+        final File initialArscFile = new File(path);
+        final File initialApkFile = (data != null && data.apkFile != null)
+                ? data.apkFile
+                : (apkPath == null ? null : new File(apkPath));
+        final Intent launchIntent = getIntent();
+        AppExecutors.io().execute(() -> {
+            ApkEditorSwitcher.Target target = ApkEditorSwitcher.resolveDexFromArsc(
+                    launchIntent, initialArscFile, initialApkFile);
+            if (target != null) {
+                AppExecutors.runOnUiIfAlive(ArscEditorPlusActivity.this, () -> enableDexSwitchDrawer(target));
+            }
+        });
     }
 
     private void buildShell(String fileName) {
@@ -196,15 +234,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
             showMainMenu();
             return true;
         });
-        toolbar.post(() -> {
-            View more = toolbar.findViewById(R.id.arsc_menu_more);
-            if (more != null) {
-                more.setOnLongClickListener(v -> {
-                    minimizeThis();
-                    return true;
-                });
-            }
-        });
+        PopupMenus.installOverflowButtonLongClick(toolbar, this::minimizeThis);
         main.addView(toolbar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         tabs = new TabLayout(this);
         main.addView(tabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -224,11 +254,11 @@ public class ArscEditorPlusActivity extends BaseActivity {
         int pad = dp(8);
         batchBar.setPadding(pad, pad, pad, pad);
         batchBar.setVisibility(View.GONE);
-        MaterialButton batchCancel = new MaterialButton(this);
-        batchCancel.setText("✕");
+        MaterialButton batchCancel = UiButtons.createIcon(
+                this, R.drawable.ic_close, android.R.string.cancel);
         batchCancel.setOnClickListener(v -> exitBatchMode());
-        MaterialButton batchSelect = new MaterialButton(this);
-        batchSelect.setText("⛶");
+        MaterialButton batchSelect = UiButtons.createIcon(
+                this, R.drawable.baseline_select_all_24, R.string.menu_select_all);
         batchSelect.setOnClickListener(v -> {
             explorerAdapter.selectAll(true);
             updateBatchLabel();
@@ -237,8 +267,9 @@ public class ArscEditorPlusActivity extends BaseActivity {
         batchLabel.setTextSize(14);
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         labelParams.leftMargin = pad;
-        MaterialButton batchGo = new MaterialButton(this);
-        batchGo.setText(R.string.save);
+        MaterialButton batchGo = UiButtons.create(
+                this, R.string.save, R.drawable.baseline_check_circle_24, UiButtons.Variant.TONAL);
+        UiButtons.configureCompactPill(batchGo);
         batchGo.setOnClickListener(v -> onBatchGo());
         batchBar.addView(batchCancel);
         batchBar.addView(batchSelect);
@@ -247,10 +278,87 @@ public class ArscEditorPlusActivity extends BaseActivity {
         batchGo.setTag("go");
         main.addView(batchBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(main, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setContentView(root);
+
+        drawerLayout = new MyDrawerLayout(this);
+        drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED);
+        drawerLayout.addView(root, new DrawerLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        int surfaceColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorSurface, Color.WHITE);
+        int onSurfaceColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorOnSurface, Color.BLACK);
+        int selectedBg = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorSecondaryContainer, 0xFFD6E3F0);
+        int selectedColor = MaterialColors.getColor(
+                this, com.google.android.material.R.attr.colorPrimary, onSurfaceColor);
+
+        LinearLayout drawerPanel = new LinearLayout(this);
+        drawerPanel.setOrientation(LinearLayout.VERTICAL);
+        drawerPanel.setBackgroundColor(surfaceColor);
+        drawerPanel.setClickable(true);
+        DrawerLayout.LayoutParams drawerLp = new DrawerLayout.LayoutParams(
+                dp(280), ViewGroup.LayoutParams.MATCH_PARENT);
+        drawerLp.gravity = GravityCompat.START;
+
+        drawerToolbar = new MaterialToolbar(this);
+        drawerToolbar.setBackgroundColor(surfaceColor);
+        drawerToolbar.setTitle(R.string.arsc_editor_plus);
+        TypedValue tv = new TypedValue();
+        int actionBarHeight = getTheme().resolveAttribute(android.R.attr.actionBarSize, tv, true)
+                ? TypedValue.complexToDimensionPixelSize(tv.data, getResources().getDisplayMetrics())
+                : dp(56);
+        drawerPanel.addView(drawerToolbar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, actionBarHeight));
+
+        LinearLayout dexRow = ApkEditorSwitcher.buildDrawerSwitchRow(
+                this, R.string.dex_editor_plus, onSurfaceColor, surfaceColor).root;
+        dexRow.setOnClickListener(v -> {
+            if (dexSwitchTarget == null) return;
+            if (data == null) {
+                Extensions.showMessage(this, R.string.loading);
+                return;
+            }
+            drawerLayout.closeDrawer(GravityCompat.START);
+            ApkEditorSwitcher.switchArscToDex(this, dexSwitchTarget);
+        });
+        drawerPanel.addView(dexRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout arscRow = ApkEditorSwitcher.buildDrawerSwitchRow(
+                this, R.string.arsc_editor_plus, selectedColor, selectedBg).root;
+        arscRow.setOnClickListener(v -> drawerLayout.closeDrawer(GravityCompat.START));
+        drawerPanel.addView(arscRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        drawerLayout.addView(drawerPanel, drawerLp);
+        setContentView(drawerLayout);
         // registerForActivityResult only works before STARTED, so build it here, never on click.
         translationExportDialog = new TranslationExportDialog(this);
         if (MODE_TRANSLATE.equals(mode)) pager.setCurrentItem(3, false);
+    }
+
+    private void enableDexSwitchDrawer(ApkEditorSwitcher.Target target) {
+        dexSwitchTarget = target;
+        if (drawerLayout != null) {
+            drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
+        }
+        if (drawerToolbar != null) {
+            drawerToolbar.setTitle(target.displayName);
+        }
+        if (toolbar != null) {
+            int onSurface = MaterialColors.getColor(
+                    this, com.google.android.material.R.attr.colorOnSurface, Color.BLACK);
+            Drawable nav = ContextCompat.getDrawable(this, R.drawable.baseline_menu_24);
+            if (nav != null) {
+                Drawable wrapped = DrawableCompat.wrap(nav.mutate());
+                DrawableCompat.setTint(wrapped, onSurface);
+                toolbar.setNavigationIcon(wrapped);
+            }
+            toolbar.setNavigationOnClickListener(v -> {
+                if (drawerLayout != null) drawerLayout.openDrawer(GravityCompat.START);
+            });
+        }
     }
 
     private String modeTitle() {
@@ -304,8 +412,8 @@ public class ArscEditorPlusActivity extends BaseActivity {
         searchInfo = new TextView(this);
         searchInfo.setTextSize(13);
         page.addView(searchInfo);
-        MaterialButton goBtn = new MaterialButton(this);
-        goBtn.setText(R.string.new_search);
+        MaterialButton goBtn = UiButtons.create(
+                this, R.string.new_search, R.drawable.baseline_search_24, UiButtons.Variant.TONAL);
         goBtn.setOnClickListener(v -> openSearchDialog(lastSearchPath));
         LinearLayout.LayoutParams goParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         goParams.topMargin = dp(8);
@@ -321,21 +429,50 @@ public class ArscEditorPlusActivity extends BaseActivity {
         return page;
     }
 
+    private String[] buildSearchTypes() {
+        return new String[]{
+                "XML",
+                getString(R.string.resource_id),
+                getString(R.string.string),
+                getString(R.string.integer),
+                getString(R.string.color)
+        };
+    }
+
+    private static boolean isTextSearchType(String type, String[] searchTypes) {
+        if (type == null || searchTypes == null || searchTypes.length < 3) return false;
+        return searchTypes[0].equalsIgnoreCase(type)
+                || searchTypes[2].equals(type)
+                || "string".equalsIgnoreCase(type);
+    }
+
+    private static int findSearchTypePos(String[] searchTypes, String target) {
+        if (target == null) return 0;
+        for (int i = 0; i < searchTypes.length; i++) {
+            if (searchTypes[i].equals(target)) return i;
+        }
+        if ("xml".equalsIgnoreCase(target)) return 0;
+        if ("string".equalsIgnoreCase(target)) return 2;
+        return 0;
+    }
+
     private void updateSearchInfo() {
         if (searchInfo == null) return;
         int n = searchAdapter == null ? 0 : searchAdapter.getItemCount();
         if (!TextUtils.isEmpty(lastSearchQuery)) {
             searchInfo.setText(n + " results - " + lastSearchQuery + " [" + lastSearchType + "]"
-                    + (TextUtils.isEmpty(lastSearchQuery) ? "" : " in " + lastSearchPath));
+                    + (TextUtils.isEmpty(lastSearchPath) ? "" : " in " + lastSearchPath));
         }
     }
 
     void openSearchDialog(String initialPath) {
-        View dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_search_dex, null);
+        MaterialAlertDialogBuilder builder = BaseDialog.builder(this);
+        android.content.Context dialogContext = builder.getContext();
+        View dialogView = LayoutInflater.from(dialogContext).inflate(R.layout.dialog_search_dex, null);
         AutoCompleteTextView etFind = dialogView.findViewById(R.id.et_find);
         ImageView historyBtn = dialogView.findViewById(R.id.btn_history_dropdown);
         EditText etPath = dialogView.findViewById(R.id.et_path);
-        Spinner spinnerSearchType = dialogView.findViewById(R.id.spinner_search_type);
+        ViewGroup spinnerContainer = dialogView.findViewById(R.id.spinner_search_type_container);
         CheckBox cbSearchSubfolders = dialogView.findViewById(R.id.cb_search_subfolders);
         CheckBox cbMatchCase = dialogView.findViewById(R.id.cb_match_case);
         CheckBox cbRegex = dialogView.findViewById(R.id.cb_regex);
@@ -363,76 +500,48 @@ public class ArscEditorPlusActivity extends BaseActivity {
         cbSearchSubfolders.setChecked(lastSearchSubfolders);
         cbMatchCase.setChecked(lastMatchCase);
         cbRegex.setChecked(lastIsRegex);
-        final String[] SEARCH_TYPES = { "XML", getString(R.string.resource_id), getString(R.string.string), getString(R.string.integer), getString(R.string.color)};
-        ArrayAdapter<String> typeAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, SEARCH_TYPES);
-        typeAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinnerSearchType.setAdapter(typeAdapter);
-        int typePos = 0;
-        for (int i = 0; i < SEARCH_TYPES.length; i++) {
-            if (SEARCH_TYPES[i].equals(lastSearchType)) {
-                typePos = i;
-                break;
-            }
-        }
-        spinnerSearchType.setSelection(typePos);
-        spinnerSearchType.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                String selected = SEARCH_TYPES[position];
-                boolean textType = selected.equals("xml") || selected.equals("string");
-                cbMatchCase.setVisibility(textType ? View.VISIBLE : View.GONE);
-                cbRegex.setVisibility(textType ? View.VISIBLE : View.GONE);
-            }
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
-        });
-        String sel = SEARCH_TYPES[typePos];
-        boolean textType = sel.equals("xml") || sel.equals("string");
-        cbMatchCase.setVisibility(textType ? View.VISIBLE : View.GONE);
-        cbRegex.setVisibility(textType ? View.VISIBLE : View.GONE);
-        historyBtn.setOnClickListener(v -> {
-            List<SearchHistoryHelper.Item> hist = SearchHistoryHelper.load(this, SearchHistoryHelper.KEY_ARSC_PLUS);
-            if (hist.isEmpty()) {
-                Extensions.showMessage(this, "No history");
-                return;
-            }
-            SearchHistoryDropdown.show(this, etFind, hist, new SearchHistoryDropdown.Listener() {
-                @Override
-                public void onSelect(String query) {
-                    etFind.setText(query);
-                    etFind.setSelection(query.length());
-                }
-                @Override
-                public void onChanged(List<SearchHistoryHelper.Item> items) {
-                    SearchHistoryHelper.save(ArscEditorPlusActivity.this, SearchHistoryHelper.KEY_ARSC_PLUS, items);
-                }
-            });
-        });
-        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+        final String[] SEARCH_TYPES = buildSearchTypes();
+        int typePos = findSearchTypePos(SEARCH_TYPES, lastSearchType);
+        final int[] selectedPos = {typePos};
+        java.util.function.Consumer<String> applyTypeVisibility = selected -> {
+            boolean textType = isTextSearchType(selected, SEARCH_TYPES);
+            cbMatchCase.setVisibility(textType ? View.VISIBLE : View.GONE);
+            cbRegex.setVisibility(textType ? View.VISIBLE : View.GONE);
+        };
+        com.google.android.material.textfield.TextInputLayout typeBox =
+                MpFields.exposedSelect(dialogContext, null, SEARCH_TYPES, typePos, pos -> {
+                    selectedPos[0] = pos;
+                    applyTypeVisibility.accept(SEARCH_TYPES[pos]);
+                });
+        spinnerContainer.addView(typeBox);
+        applyTypeVisibility.accept(SEARCH_TYPES[typePos]);
+        AlertDialog dialog = builder
                 .setTitle(R.string.search_resources)
                 .setView(dialogView)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, null)
                 .create();
+        historyBtn.setOnClickListener(v -> SearchHistoryDropdown.showForInput(
+                this, etFind, etFind, SearchHistoryHelper.KEY_ARSC_PLUS, this, dialog));
         KeyboardUtil.focusOnShow(dialog, etFind,
                 lastSearchQuery != null && !lastSearchQuery.isEmpty());
         dialog.show();
+        DialogUtil.keepButtonsHorizontal(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String q = etFind.getText() == null ? "" : etFind.getText().toString();
-            String picked = spinnerSearchType.getSelectedItem() == null ? SEARCH_TYPES[0] : spinnerSearchType.getSelectedItem().toString();
+            String picked = SEARCH_TYPES[selectedPos[0]];
             if (!Arrays.asList(SEARCH_TYPES).contains(picked)) {
                 Extensions.showMessage(this, R.string.pick_a_search_type);
                 return;
             }
             boolean matchCase = cbMatchCase.isChecked();
             boolean regex = cbRegex.isChecked();
-            if (regex && !q.isEmpty() && (picked.equals("xml") || picked.equals("string"))) {
+            if (regex && !q.isEmpty() && isTextSearchType(picked, SEARCH_TYPES)) {
                 try {
                     if (matchCase) Pattern.compile(q);
                     else Pattern.compile(q, Pattern.CASE_INSENSITIVE);
                 } catch (Exception e) {
-                    Extensions.showMessage(this, R.string.bad_regex);
+                    Extensions.showMessage(dialog, R.string.bad_regex);
                     return;
                 }
             }
@@ -577,7 +686,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         root.addView(cbCase);
         root.addView(cbRegex);
         root.addView(cbExact);
-        new MaterialAlertDialogBuilder(this)
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.filter_strings)
                 .setView(root)
                 .setNegativeButton(R.string.clear, (d, w) -> {
@@ -588,23 +697,31 @@ public class ArscEditorPlusActivity extends BaseActivity {
                     saveStringsFilter();
                     refreshStrings();
                 })
-                .setPositiveButton(R.string.apply, (d, w) -> {
-                    String q = input.getText() == null ? "" : input.getText().toString();
-                    if (cbRegex.isChecked() && !q.isEmpty()) {
-                        try {
-                            Pattern.compile(q);
-                        } catch (Exception e) {
-                            Extensions.showMessage(this, R.string.bad_regex);
-                            return;
-                        }
-                    }
-                    stringsFilterQuery = q;
-                    stringsMatchCase = cbCase.isChecked();
-                    stringsRegex = cbRegex.isChecked();
-                    stringsExact = cbExact.isChecked();
-                    saveStringsFilter();
-                    refreshStrings();
-                }).show();
+                .setPositiveButton(R.string.apply, null)
+                .create();
+        SearchHistoryDropdown.attach(box, input, SearchHistoryHelper.KEY_ARSC_STRINGS_FILTER, this, dialog);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String q = input.getText() == null ? "" : input.getText().toString();
+            if (cbRegex.isChecked() && !q.isEmpty()) {
+                try {
+                    Pattern.compile(q);
+                } catch (Exception e) {
+                    Extensions.showMessage(dialog, R.string.bad_regex);
+                    return;
+                }
+            }
+            stringsFilterQuery = q;
+            stringsMatchCase = cbCase.isChecked();
+            stringsRegex = cbRegex.isChecked();
+            stringsExact = cbExact.isChecked();
+            saveStringsFilter();
+            refreshStrings();
+            if (!q.trim().isEmpty()) {
+                SearchHistoryHelper.push(this, SearchHistoryHelper.KEY_ARSC_STRINGS_FILTER, q);
+            }
+            dialog.dismiss();
+        });
     }
 
     /** Keeps the strings filter across sessions (also re-applied on create). */
@@ -644,32 +761,43 @@ public class ArscEditorPlusActivity extends BaseActivity {
         root.addView(cbCase);
         root.addView(cbRegex);
         root.addView(cbExact);
-        new MaterialAlertDialogBuilder(this)
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle(R.string.replace_in_all_strings)
                 .setView(root)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.replace, (d, w) -> {
-                    String find = findInput.getText() == null ? "" : findInput.getText().toString();
-                    String repl = replInput.getText() == null ? "" : replInput.getText().toString();
-                    if (find.isEmpty()) return;
-                    boolean mc = cbCase.isChecked();
-                    boolean rx = cbRegex.isChecked();
-                    boolean ex = cbExact.isChecked();
-                    if (rx) {
-                        try {
-                            Pattern.compile(find);
-                        } catch (Exception e) {
-                            Extensions.showMessage(this, R.string.bad_regex);
-                            return;
-                        }
-                    }
-                    replacePrefs.edit()
-                            .putBoolean("arsc_strings_replace_case", mc)
-                            .putBoolean("arsc_strings_replace_regex", rx)
-                            .putBoolean("arsc_strings_replace_exact", ex)
-                            .apply();
-                    stageStringsReplace(find, repl, mc, rx, ex);
-                }).show();
+                .setPositiveButton(R.string.replace, null)
+                .create();
+        SearchHistoryDropdown.attach(findBox, findInput, SearchHistoryHelper.KEY_ARSC_STRINGS_FILTER, this, dialog);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String find = findInput.getText() == null ? "" : findInput.getText().toString();
+            String repl = replInput.getText() == null ? "" : replInput.getText().toString();
+            if (find.isEmpty()) {
+                dialog.dismiss();
+                return;
+            }
+            boolean mc = cbCase.isChecked();
+            boolean rx = cbRegex.isChecked();
+            boolean ex = cbExact.isChecked();
+            if (rx) {
+                try {
+                    Pattern.compile(find);
+                } catch (Exception e) {
+                    Extensions.showMessage(dialog, R.string.bad_regex);
+                    return;
+                }
+            }
+            replacePrefs.edit()
+                    .putBoolean("arsc_strings_replace_case", mc)
+                    .putBoolean("arsc_strings_replace_regex", rx)
+                    .putBoolean("arsc_strings_replace_exact", ex)
+                    .apply();
+            if (!find.trim().isEmpty()) {
+                SearchHistoryHelper.push(this, SearchHistoryHelper.KEY_ARSC_STRINGS_FILTER, find);
+            }
+            stageStringsReplace(find, repl, mc, rx, ex);
+            dialog.dismiss();
+        });
     }
 
     private void stageStringsReplace(String find, String repl, boolean matchCase, boolean regex, boolean exact) {
@@ -774,6 +902,11 @@ public class ArscEditorPlusActivity extends BaseActivity {
                     historyAdapter.refresh();
                     if (MODE_QUERIER.equals(mode)) {
                         ArscQuerier.showDialog(this);
+                    } else {
+                        EditorLongPressHints.showIfNeeded(ArscEditorPlusActivity.this,
+                                "arsc_editor_plus", R.string.arsc_editor_plus,
+                                EditorLongPressHints.minimizeHint(),
+                                EditorLongPressHints.hint(R.string.lp_target_arsc_plus_item, R.string.lp_action_arsc_plus_item));
                     }
                 });
             } catch (Exception e) {
@@ -814,7 +947,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
                 data.save();
                 AppExecutors.runOnUiIfAlive(ArscEditorPlusActivity.this, () -> {
                     dirty = false;
-                    if (data.apkFile != null) savedThisSession = true;
+                    savedThisSession = true;
                     toolbar.setSubtitle(data.arscFile.getName());
                     rebuildTree();
                     refreshStrings();
@@ -829,12 +962,30 @@ public class ArscEditorPlusActivity extends BaseActivity {
     }
 
     void finishWithApkResult() {
-        if (data != null && data.apkFile != null && savedThisSession && data.arscFile != null) {
-            Intent result = new Intent();
-            result.setData(Uri.fromFile(data.arscFile));
-            if (data.apkFile != null) result.putExtra("zipFilePath", data.apkFile.getAbsolutePath());
-            if (data.zipEntryPath != null) result.putExtra("zipEntryPath", data.zipEntryPath);
-            setEditorResult(757, result);
+        if (data != null && savedThisSession && data.arscFile != null) {
+            if (data.apkFile != null) {
+                Intent result = new Intent();
+                result.setData(Uri.fromFile(data.arscFile));
+                result.putExtra("zipFilePath", data.apkFile.getAbsolutePath());
+                if (data.zipEntryPath != null) result.putExtra("zipEntryPath", data.zipEntryPath);
+                setEditorResult(757, result);
+                finish();
+                return;
+            }
+            if (sourceFilePath != null) {
+                // Standalone file opened from the browser: edits live in the
+                // staged copy, so write it back over the original on exit.
+                // On failure stay open so the user can retry exiting.
+                AppExecutors.io().execute(() -> {
+                    try {
+                        ArscWriteBack.writeBack(this, data.arscFile, sourceFilePath);
+                        AppExecutors.runOnUiIfAlive(this, this::finish);
+                    } catch (Exception e) {
+                        AppExecutors.runOnUiIfAlive(this, () -> new ErrorUtil(this).showError(e));
+                    }
+                });
+                return;
+            }
         }
         finish();
     }
@@ -928,7 +1079,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
                 .setTitle(R.string.unsaved_changes)
                 .setMessage(R.string.save_before_exit)
                 .setPositiveButton(R.string.save, (d, w) -> saveNow(this::finishWithApkResult))
-                .setNegativeButton(R.string.discard, (d, w) -> finish())
+                .setNegativeButton(R.string.discard, (d, w) -> finishWithApkResult())
                 .setNeutralButton(R.string.minimize, (d, w) -> minimizeThis())
                 .show();
     }
@@ -957,7 +1108,17 @@ public class ArscEditorPlusActivity extends BaseActivity {
                 dirty,
                 batchRemove,
                 savedThisSession,
-                pager != null ? pager.getCurrentItem() : 0);
+                pager != null ? pager.getCurrentItem() : 0,
+                lastSearchQuery,
+                lastSearchType,
+                lastSearchPath,
+                lastSearchSubfolders,
+                lastMatchCase,
+                lastIsRegex,
+                stringsFilterQuery,
+                stringsMatchCase,
+                stringsRegex,
+                stringsExact);
     }
 
     private static final class ParkedArscPlusState implements MinimizedEditors.ParkedState {
@@ -966,14 +1127,38 @@ public class ArscEditorPlusActivity extends BaseActivity {
         final boolean batchRemove;
         final boolean savedThisSession;
         final int selectedTab;
+        final String lastSearchQuery;
+        final String lastSearchType;
+        final String lastSearchPath;
+        final boolean lastSearchSubfolders;
+        final boolean lastMatchCase;
+        final boolean lastIsRegex;
+        final String stringsFilterQuery;
+        final boolean stringsMatchCase;
+        final boolean stringsRegex;
+        final boolean stringsExact;
 
         ParkedArscPlusState(ArscData data, boolean dirty, boolean batchRemove,
-                            boolean savedThisSession, int selectedTab) {
+                            boolean savedThisSession, int selectedTab,
+                            String lastSearchQuery, String lastSearchType, String lastSearchPath,
+                            boolean lastSearchSubfolders, boolean lastMatchCase, boolean lastIsRegex,
+                            String stringsFilterQuery, boolean stringsMatchCase,
+                            boolean stringsRegex, boolean stringsExact) {
             this.data = data;
             this.dirty = dirty;
             this.batchRemove = batchRemove;
             this.savedThisSession = savedThisSession;
             this.selectedTab = selectedTab;
+            this.lastSearchQuery = lastSearchQuery;
+            this.lastSearchType = lastSearchType;
+            this.lastSearchPath = lastSearchPath;
+            this.lastSearchSubfolders = lastSearchSubfolders;
+            this.lastMatchCase = lastMatchCase;
+            this.lastIsRegex = lastIsRegex;
+            this.stringsFilterQuery = stringsFilterQuery;
+            this.stringsMatchCase = stringsMatchCase;
+            this.stringsRegex = stringsRegex;
+            this.stringsExact = stringsExact;
         }
 
         @Override
@@ -987,6 +1172,10 @@ public class ArscEditorPlusActivity extends BaseActivity {
 
     @Override
     public void onBackPressed() {
+        if (drawerLayout != null && drawerLayout.isDrawerOpen(GravityCompat.START)) {
+            drawerLayout.closeDrawer(GravityCompat.START);
+            return;
+        }
         if (explorerAdapter != null && explorerAdapter.isBatchMode()) {
             exitBatchMode();
             return;
@@ -1050,7 +1239,9 @@ public class ArscEditorPlusActivity extends BaseActivity {
         root.addView(info);
         EditText input;
         if (type == ValueType.BOOLEAN) {
-            MaterialAutoCompleteTextView boolTv = new MaterialAutoCompleteTextView(this);
+            TextInputLayout boolBox = UiFields.dropdownBox(this, getString(R.string.value));
+            MaterialAutoCompleteTextView boolTv = new MaterialAutoCompleteTextView(boolBox.getContext());
+            UiFields.ensureInputPadding(boolTv);
             boolTv.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_dropdown_item_1line, new String[]{"true", "false"}));
             boolean current = false;
             try {
@@ -1059,7 +1250,6 @@ public class ArscEditorPlusActivity extends BaseActivity {
             }
             boolTv.setText(Boolean.toString(current), false);
             boolTv.setInputType(InputType.TYPE_NULL);
-            TextInputLayout boolBox = UiFields.box(this, getString(R.string.value));
             boolBox.addView(boolTv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             root.addView(boolBox);
             input = boolTv;
@@ -1201,11 +1391,17 @@ public class ArscEditorPlusActivity extends BaseActivity {
             } else if (itemId == R.id.action_search_in_type) {
                 openSearchDialog(node.key);
                 return true;
+            } else if (itemId == R.id.action_copy_config) {
+                ArscConfigUi.promptCopyConfig(this, data, tb, this::onConfigMutated);
+                return true;
+            } else if (itemId == R.id.action_rename_config) {
+                ArscConfigUi.promptRenameConfig(this, data, tb, this::onConfigMutated);
+                return true;
             } else if (itemId == R.id.action_export_config) {
                 exportEntriesNow(ArscData.resourcesOf(tb));
                 return true;
             } else if (itemId == R.id.action_delete_config) {
-                confirmDeleteConfig(tb);
+                ArscConfigUi.confirmDeleteConfig(this, data, tb, this::onConfigMutated);
                 return true;
             }
             return false;
@@ -1214,58 +1410,17 @@ public class ArscEditorPlusActivity extends BaseActivity {
         menu.show();
     }
 
-
-    private void confirmDeleteConfig(TypeBlock tb) {
-        String label = ArscData.configLabel(tb);
-        new MaterialAlertDialogBuilder(this)
-                .setTitle(getString(R.string.deletex, label))
-                .setMessage(R.string.delete_entry_info)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.delete, (d, w) -> {
-                    int n = data.deleteTypeBlock(tb);
-                    if (n > 0) {
-                        markDirty();
-                        rebuildTree();
-                        refreshStrings();
-                        historyAdapter.refresh();
-                        Extensions.showMessage(this, getString(R.string.deleted_x_entries, n));
-                    } else {
-                        Extensions.showMessage(this, R.string.nothing_deleted);
-                    }
-                }).show();
+    private void onConfigMutated() {
+        markDirty();
+        rebuildTree();
+        refreshStrings();
+        historyAdapter.refresh();
     }
 
     private void openTypeInfo(ArscData.Node node) {
         if (node == null || node.parent == null || !(node.parent.tag instanceof SpecTypePair spec)) return;
-        try {
-            int typeId = spec.getId();
-            StringBuilder sb = new StringBuilder();
-            sb.append("<?xml version='1.0' encoding='utf-8' ?>\n");
-            sb.append(String.format(Locale.US, "<type id=\"0x%02x\">\n", typeId));
-
-            List<ResourceEntry> entries = ArscData.resourcesOf(spec);
-            Collections.sort(entries, (a, b) -> Integer.compare(a.getResourceId(), b.getResourceId()));
-            for (ResourceEntry entry : entries) {
-                if (entry == null) continue;
-                String name = entry.getName();
-                int resId = entry.getResourceId();
-                sb.append(String.format(Locale.US, "  <entry id=\"0x%08x\" name=\"%s\" />\n", resId, name != null ? name : ""));
-            }
-            sb.append("</type>\n");
-
-            String typeName = spec.getTypeName();
-            File tempXml = new File(getCacheDir(), (typeName != null ? typeName : "type") + "_type_info.xml");
-            try (FileOutputStream fos = new FileOutputStream(tempXml)) {
-                fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
-            }
-
-            Intent intent = new Intent(this, TextEditorActivity.class);
-            intent.setAction(Intent.ACTION_VIEW);
-            intent.setData(Uri.fromFile(tempXml));
-            startActivity(intent);
-        } catch (Exception e) {
-            Extensions.showMessage(this, "Failed to generate type-info: " + e.getMessage());
-        }
+        startActivityForResult(ArscTextActivity.createTypeInfoIntent(this, data, spec,
+                node.parent.key + "/type-info"), REQ_TEXT);
     }
 
     void openTextPage(TypeBlock tb, String highlightName) {
@@ -1349,6 +1504,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         props.selection_mode = FilePickerDialog.SINGLE_MODE;
         props.selection_type = FilePickerDialog.FILE_SELECT;
         props.extensions = new String[]{".zip", ".apk", ".apks", ".xapk"};
+        props.preferenceKey = "arsc_import_zip";
         FilePickerDialog picker = new FilePickerDialog(this, props);
         picker.setTitle(getString(R.string.select_zip));
         picker.setDialogSelectionListener(files -> {
@@ -1406,6 +1562,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         FilePickerDialog.Properties props = new FilePickerDialog.Properties();
         props.selection_mode = FilePickerDialog.SINGLE_MODE;
         props.selection_type = FilePickerDialog.DIR_SELECT;
+        props.preferenceKey = "arsc_export_strings";
         FilePickerDialog picker = new FilePickerDialog(this, props);
         picker.setTitle(getString(R.string.select_directory));
         picker.setDialogSelectionListener(files -> {
@@ -1444,6 +1601,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         props.selection_mode = FilePickerDialog.SINGLE_MODE;
         props.selection_type = FilePickerDialog.FILE_SELECT;
         props.extensions = new String[]{".xml"};
+        props.preferenceKey = "arsc_import_strings";
         FilePickerDialog picker = new FilePickerDialog(this, props);
         picker.setTitle(getString(R.string.select_strings_file));
         picker.setDialogSelectionListener(files -> {
@@ -1545,6 +1703,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         FilePickerDialog.Properties props = new FilePickerDialog.Properties();
         props.selection_mode = FilePickerDialog.SINGLE_MODE;
         props.selection_type = FilePickerDialog.DIR_SELECT;
+        props.preferenceKey = "arsc_export_entries";
         FilePickerDialog picker = new FilePickerDialog(this, props);
         picker.setTitle(getString(R.string.select_directory));
         picker.setDialogSelectionListener(files -> {
@@ -1562,6 +1721,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         FilePickerDialog.Properties props = new FilePickerDialog.Properties();
         props.selection_mode = FilePickerDialog.SINGLE_MODE;
         props.selection_type = FilePickerDialog.DIR_SELECT;
+        props.preferenceKey = "arsc_export_entries";
         FilePickerDialog picker = new FilePickerDialog(this, props);
         picker.setTitle(getString(R.string.select_directory));
         picker.setDialogSelectionListener(files -> {
@@ -1608,7 +1768,7 @@ public class ArscEditorPlusActivity extends BaseActivity {
         final boolean regex = lastIsRegex;
         Extensions.showMessage(this, R.string.arsc_searching);
         AppExecutors.io().execute(() -> {
-            final String[] SEARCH_TYPES = { "XML", getString(R.string.resource_id), getString(R.string.string), getString(R.string.integer), getString(R.string.color)};
+            final String[] SEARCH_TYPES = buildSearchTypes();
             List<ArscData.SearchHit> hits = data.search(query, type, path, subfolders, matchCase, regex, SEARCH_TYPES);
             AppExecutors.runOnUiIfAlive(ArscEditorPlusActivity.this, () -> {
                 searchAdapter.setHits(hits);
@@ -1621,14 +1781,20 @@ public class ArscEditorPlusActivity extends BaseActivity {
     void openSearchWith(String query, String path) {
         lastSearchQuery = query == null ? "" : query;
         lastSearchPath = path == null ? "" : path;
+        if (!lastSearchQuery.trim().isEmpty()) {
+            SearchHistoryHelper.push(this, SearchHistoryHelper.KEY_ARSC_PLUS, lastSearchQuery);
+        }
         selectPage(2);
         runSearch();
     }
 
     void querierStringSearch(String query) {
         lastSearchQuery = query == null ? "" : query;
-        lastSearchType = "string";
+        lastSearchType = getString(R.string.string);
         lastSearchPath = "";
+        if (!lastSearchQuery.trim().isEmpty()) {
+            SearchHistoryHelper.push(this, SearchHistoryHelper.KEY_ARSC_PLUS, lastSearchQuery);
+        }
         selectPage(2);
         runSearch();
     }
@@ -1789,8 +1955,9 @@ public class ArscEditorPlusActivity extends BaseActivity {
             TextView text = new TextView(ArscEditorPlusActivity.this);
             text.setTextSize(14);
             LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            MaterialButton revertBtn = new MaterialButton(ArscEditorPlusActivity.this);
-            revertBtn.setText(R.string.revert);
+            MaterialButton revertBtn = UiButtons.create(
+                    ArscEditorPlusActivity.this, R.string.revert, 0, UiButtons.Variant.OUTLINED);
+            UiButtons.configureCompactPill(revertBtn);
             row.addView(text, textParams);
             row.addView(revertBtn);
             return new Holder(row, text, revertBtn);

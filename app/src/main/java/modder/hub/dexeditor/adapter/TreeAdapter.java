@@ -44,6 +44,7 @@ import android.text.SpannableString;
 import android.text.style.BackgroundColorSpan;
 import android.util.TypedValue;
 import android.view.LayoutInflater;
+import android.view.Menu;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CheckBox;
@@ -73,6 +74,7 @@ import java.util.Objects;
 import java.util.Set;
 
 import io.github.abdurazaaqmohammed.MPManager.R;
+import io.github.abdurazaaqmohammed.ui.common.util.PopupMenus;
 import io.github.abdurazaaqmohammed.ui.common.util.Haptics;
 import io.github.abdurazaaqmohammed.ui.main.FileIconSpec;
 import io.github.abdurazaaqmohammed.util.io.CopyUtil;
@@ -911,7 +913,6 @@ public class TreeAdapter extends RecyclerView.Adapter<TreeAdapter.ViewHolder> {
         popup.getMenu().add(0, 0, 0, "Copy");
         if (!isDeleted) {
             popup.getMenu().add(0, 1, 0, "Locate");
-            popup.getMenu().add(0, 2, 0, "Compare the difference");
         }
 
         popup.setOnMenuItemClickListener(item -> {
@@ -920,8 +921,6 @@ public class TreeAdapter extends RecyclerView.Adapter<TreeAdapter.ViewHolder> {
                 showCopySubMenu(view, node);
             } else if (id == 1) {
                 if (listener != null) listener.onLocate(node);
-            } else if (id == 2) {
-                if (listener != null) listener.onCompare(node);
             }
             return true;
         });
@@ -972,35 +971,44 @@ public class TreeAdapter extends RecyclerView.Adapter<TreeAdapter.ViewHolder> {
         sub.show();
     }
 
+    private static final int MENU_SEARCH = 1;
+    private static final int MENU_COPY = 2;
+    private static final int MENU_ADD = 3;
+    private static final int MENU_DELETE = 4;
+    private static final int MENU_RENAME = 5;
+    private static final int MENU_BATCH = 6;
+
     @SuppressLint("NotifyDataSetChanged")
     private void showPopupMenu(View view, TreeNode node, int position) {
-        PopupMenu popup = new PopupMenu(context, view);
-        if (node.isDirectory()) {
-            popup.getMenu().add("Search");
-        } else {
-            popup.getMenu().add("Copy");
-        }
-        popup.getMenu().add("Add");
-        popup.getMenu().add("Delete");
-        popup.getMenu().add("Rename");
-        popup.getMenu().add("Batch operations");
-
-        popup.setOnMenuItemClickListener(item -> {
-            String title = Objects.requireNonNull(item.getTitle()).toString();
-            switch (title) {
-                case "Search":
+        // Localized titles dispatched by item id (never by title text).
+        PopupMenus.show(view, menu -> {
+            if (node.isDirectory()) {
+                menu.add(Menu.NONE, MENU_SEARCH, 0, R.string.search);
+            } else {
+                menu.add(Menu.NONE, MENU_COPY, 0, R.string.copy);
+            }
+            menu.add(Menu.NONE, MENU_ADD, 0, R.string.add);
+            menu.add(Menu.NONE, MENU_DELETE, 0, R.string.delete);
+            menu.add(Menu.NONE, MENU_RENAME, 0, R.string.rename);
+            menu.add(Menu.NONE, MENU_BATCH, 0, R.string.batch_operations);
+        }, item -> {
+            switch (item.getItemId()) {
+                case MENU_SEARCH:
                     if (listener != null) listener.onSearch(node);
                     break;
-                case "Copy":
+                case MENU_COPY:
                     showCopySubMenu(view, node);
                     break;
-                case "Delete":
+                case MENU_DELETE:
                     showDeleteDialog(node, position);
                     break;
-                case "Add":
+                case MENU_RENAME:
+                    if (listener != null) listener.onRename(node);
+                    break;
+                case MENU_ADD:
                     if (listener != null) listener.onAddClass(node);
                     break;
-                case "Batch operations":
+                case MENU_BATCH:
                     isSelectionMode = true;
                     TreeHelper.setCheckedRecursive(node, true);
                     notifyDataSetChanged();
@@ -1009,12 +1017,10 @@ public class TreeAdapter extends RecyclerView.Adapter<TreeAdapter.ViewHolder> {
                     }
                     break;
                 default:
-                    Toast.makeText(context, title + " not implemented yet", Toast.LENGTH_SHORT).show();
                     break;
             }
             return true;
         });
-        popup.show();
     }
 
     private void showDeleteDialog(TreeNode node, int position) {
@@ -1177,9 +1183,6 @@ public class TreeAdapter extends RecyclerView.Adapter<TreeAdapter.ViewHolder> {
         default void onLocate(TreeNode node) {
         }
 
-        default void onCompare(TreeNode node) {
-        }
-
         default void onCopyName(TreeNode node) {
         }
 
@@ -1187,6 +1190,9 @@ public class TreeAdapter extends RecyclerView.Adapter<TreeAdapter.ViewHolder> {
         }
 
         default void onAddClass(TreeNode node) {
+        }
+
+        default void onRename(TreeNode node) {
         }
     }
 

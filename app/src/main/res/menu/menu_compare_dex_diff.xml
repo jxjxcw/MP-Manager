@@ -53,6 +53,11 @@
         android:icon="@drawable/ic_eye_mt"
         android:title="@string/match_case" />
     <item
+        android:id="@+id/action_word_wrap"
+        android:checkable="true"
+        android:icon="@drawable/baseline_text_snippet_24"
+        android:title="@string/word_wrap" />
+    <item
         android:id="@+id/action_diff_search"
         android:icon="@drawable/baseline_search_24"
         android:title="@string/search" />
@@ -60,6 +65,25 @@
         android:id="@+id/action_diff_jump"
         android:icon="@drawable/ic_jump_line_mt"
         android:title="@string/jump_to_line" />
+    <item
+        android:id="@+id/action_diff_copy"
+        android:icon="@drawable/baseline_content_copy_24"
+        android:title="@android:string/copy">
+        <menu>
+            <item
+                android:id="@+id/action_copy_select_text"
+                android:title="@string/select_copy_text" />
+            <item
+                android:id="@+id/action_copy_diff"
+                android:title="@string/copy_diff" />
+            <item
+                android:id="@+id/action_copy_old"
+                android:title="@string/copy_old_smali" />
+            <item
+                android:id="@+id/action_copy_new"
+                android:title="@string/copy_new_smali" />
+        </menu>
+    </item>
     <item
         android:id="@+id/action_compare_dex_exit"
         android:icon="@drawable/ic_close_mt"

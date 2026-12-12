@@ -39,6 +39,7 @@ public class FastScrollerRecyclerView extends RecyclerView {
     private float dragRelativeY = 0f;
     private boolean isDefaultScrollBarEnabled = true;
     private boolean isTrackVisible = true;
+    private boolean alwaysShowScroller = false;
     private ItemAnimator savedAnimator;
     private int pendingScrollPosition = -1;
     /**
@@ -128,6 +129,25 @@ public class FastScrollerRecyclerView extends RecyclerView {
         invalidate();
     }
 
+    /** Keeps the draggable fast-scroller thumb visible whenever the list is scrollable. */
+    public void setAlwaysShowScroller(boolean alwaysShow) {
+        this.alwaysShowScroller = alwaysShow;
+        if (alwaysShow) {
+            removeCallbacks(hideScrollerRunnable);
+        }
+        invalidate();
+    }
+
+    /** Temporarily reveals the fast-scroller thumb (e.g. right after dialog layout). */
+    public void peekScroller() {
+        lastInteractionTime = SystemClock.uptimeMillis();
+        removeCallbacks(hideScrollerRunnable);
+        if (!alwaysShowScroller) {
+            postDelayed(hideScrollerRunnable, 1500);
+        }
+        invalidate();
+    }
+
     @Override
     protected void dispatchDraw(@NonNull Canvas canvas) {
         super.dispatchDraw(canvas);
@@ -166,7 +186,7 @@ public class FastScrollerRecyclerView extends RecyclerView {
         float alphaMultiplier = 1.0f;
         float slideOffset = 0.0f;
 
-        if (!isDragging) {
+        if (!isDragging && !alwaysShowScroller) {
             long timeSinceInteraction = SystemClock.uptimeMillis() - lastInteractionTime;
             if (timeSinceInteraction >= 1500) {
                 float fadeProgress = Math.min(1.0f, (timeSinceInteraction - 1500) / 300.0f);
@@ -189,18 +209,20 @@ public class FastScrollerRecyclerView extends RecyclerView {
 
         int width = getWidth();
         int height = getHeight();
+        boolean isRtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
         // Apply slide animation
         canvas.save();
-        canvas.translate(slideOffset, 0);
+        canvas.translate(isRtl ? -slideOffset : slideOffset, 0);
 
         // 1. Draw Track
         if (isTrackVisible) {
             int trackColor = 0x11000000; // Very faint track
             int trackAlpha = (int) (Color.alpha(trackColor) * alphaMultiplier);
             scrollerPaint.setColor((trackAlpha << 24) | (trackColor & 0x00FFFFFF));
-            float trackLeft = width - thumbWidth;
-            canvas.drawRect(trackLeft, 0, width, height, scrollerPaint);
+            float trackLeft = isRtl ? 0 : width - thumbWidth;
+            float trackRight = isRtl ? thumbWidth : width;
+            canvas.drawRect(trackLeft, 0, trackRight, height, scrollerPaint);
         }
 
         // 2. Draw Thumb
@@ -218,19 +240,20 @@ public class FastScrollerRecyclerView extends RecyclerView {
         }
 
         float thumbBottom = thumbTop + thumbHeight;
-        float thumbLeft = width - thumbWidth;
+        float thumbLeft = isRtl ? 0 : width - thumbWidth;
+        float thumbRight = isRtl ? thumbWidth : width;
 
         // Update hit-rect for touch events
         float density = getContext().getResources().getDisplayMetrics().density;
         float touchWidth = 40.0f * density;
         float touchPaddingVertical = 12.0f * density; 
 
-        thumbRect.set(width - touchWidth,
+        thumbRect.set(isRtl ? 0 : width - touchWidth,
                 thumbTop - touchPaddingVertical,
-                width,
+                isRtl ? touchWidth : width,
                 thumbBottom + touchPaddingVertical);
 
-        canvas.drawRect(thumbLeft, thumbTop, width, thumbBottom, scrollerPaint);
+        canvas.drawRect(thumbLeft, thumbTop, thumbRight, thumbBottom, scrollerPaint);
 
         canvas.restore();
 
